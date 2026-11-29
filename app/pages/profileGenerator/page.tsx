@@ -9,6 +9,8 @@
     3. n8n answers with the extracted info; every value that matches a
        field of the Personal Information form is filled in automatically.
     4. The user can review and edit every field.
+    5. "Submit CV" sends every field (section + label + value) as JSON to
+       the n8n workflow  .../webhook/submitCV
 */
 
 import { createContext, useContext, useEffect, useRef, useState } from "react";
@@ -19,8 +21,15 @@ import { createClient } from "@/lib/supabase/client";
 /* Config                                                              */
 /* ------------------------------------------------------------------ */
 const UPLOAD_CV_WEBHOOK = "https://n8naurora.duckdns.org/webhook/upload-cv-indeed";
+const SUBMIT_CV_WEBHOOK = "https://n8naurora.duckdns.org/webhook/submitCV";
 const MAX_FILE_MB = 5;
 const REQUEST_TIMEOUT_MS = 120_000;
+
+/* Look & feel */
+const BLUE = "#2b5cff"; // form outline colour (same blue as the active sidebar item)
+const SIDEBAR_COLOR = "#0a0e2d"; // arrows use the left sidebar colour
+const SIDEBAR_DARK = "#04061a"; // darker edge under the arrows (3D look)
+const TAB_START = 24; // px: how far from the left edge the first arrow starts
 
 /* ------------------------------------------------------------------ */
 /* Form model                                                          */
@@ -298,7 +307,7 @@ type NeonCtxType = {
 };
 const NeonCtx = createContext<NeonCtxType>({ values: {}, filled: {}, setValue: () => {} });
 
-function Fld({ id, label, c, ph, h }: { id: string; label: string; c: string; ph: string; h?: number }) {
+function Fld({ id, label, ph, h }: { id: string; label: string; c?: string; ph: string; h?: number }) {
   const { values, filled, setValue } = useContext(NeonCtx);
   const common = {
     id: "f_" + id,
@@ -317,13 +326,54 @@ function Fld({ id, label, c, ph, h }: { id: string; label: string; c: string; ph
         <textarea
           {...common}
           onChange={(e) => setValue(id, e.target.value)}
-          style={{ "--c": c, height: h + "px", paddingTop: "14px", resize: "none" } as CSSProperties}
+          style={{ height: h + "px", paddingTop: "14px", resize: "none" } as CSSProperties}
         />
       ) : (
-        <input {...common} onChange={(e) => setValue(id, e.target.value)} style={{ "--c": c } as CSSProperties} />
+        <input {...common} onChange={(e) => setValue(id, e.target.value)} />
       )}
     </div>
   );
+}
+
+/* section names, in the same order as the ids s0 ... s8 */
+const SECTION_NAMES = [
+  "Upload CV",
+  "Profile Information",
+  "Education",
+  "Projects",
+  "Work Experience",
+  "Certifications",
+  "Skills",
+  // "Cover Letter",
+  // "CV Preview",
+];
+
+/** Every field of the form, with its section + label, ready to send to n8n. */
+function buildSubmitPayload(values: Record<string, string>, email: string, userId: string, cvFileName: string) {
+  const fields: { id: string; section: string; label: string; value: string }[] = [];
+  const data: Record<string, Record<string, string>> = {};
+  const seen: Record<string, number> = {};
+
+  NEON_FIELDS.forEach((f) => {
+    const section = SECTION_NAMES[Number(f.s.slice(1))] ?? f.s;
+    const value = (values[f.id] ?? "").trim();
+    fields.push({ id: f.id, section, label: f.l, value });
+
+    // some labels repeat inside one section (e.g. two "Skill" fields): number the repeats
+    const k = section + "|" + f.l;
+    seen[k] = (seen[k] ?? 0) + 1;
+    const key = seen[k] === 1 ? f.l : `${f.l} (${seen[k]})`;
+    (data[section] ??= {})[key] = value;
+  });
+
+  return {
+    submittedAt: new Date().toISOString(),
+    email,
+    "user id": userId,
+    cvFileName,
+    fields, // flat list: [{ id, section, label, value }]
+    data, // grouped: { "Profile Information": { "Full name": "..." } }
+  };
 }
 
 /* where each of the old 15 form values goes in the neon form */
@@ -440,28 +490,53 @@ function mapToNeon(raw: unknown, userEmail: string): Record<string, string> {
 }
 
 /* ---------------- Neon timeline form ---------------- */
-const NEON_COLORS = ["#22b8ff", "#4d7bff", "#9b5cff", "#ff2bd6", "#ff3d6e", "#ff8a1f", "#f2c200", "#7ddc1f", "#00d68f"];
-const NEON_DARK = ["#0f5272", "#223772", "#452972", "#721360", "#721b31", "#723e0d", "#6c5700", "#38630d", "#006040"];
-
 const NEON_CSS = `
 body{margin:0;font-family:system-ui,-apple-system,"Segoe UI",sans-serif}
 .fl{display:block;font-size:12px;font-weight:700;color:#0b1024;margin:0 0 7px 4px}
-.fi{height:46px;border-radius:12px;border:1.5px solid var(--c);background:linear-gradient(180deg,#f3f5fb,#fff);box-shadow:0 0 10px var(--c),inset 0 3px 5px rgba(11,16,36,.10);display:flex;align-items:center;padding:0 16px;font-size:13px;color:#6b7390;box-sizing:border-box}
+.fi{height:46px;border-radius:12px;border:1.5px solid ${BLUE};background:#fff;box-shadow:none;display:flex;align-items:center;padding:0 16px;font-size:13px;color:#6b7390;box-sizing:border-box}
 .sh{display:flex;align-items:center;gap:16px;margin:0 0 16px;font-size:15px;font-weight:800;color:#0b1024;letter-spacing:.2px}
-.sh i{flex:1;height:2px;border-radius:2px;background:linear-gradient(90deg,var(--c),#ffffff00);box-shadow:0 0 8px var(--c)}
+.sh i{flex:1;height:1.5px;border-radius:2px;background:linear-gradient(90deg,${BLUE},#ffffff00)}
 .sg{display:grid;grid-template-columns:1fr;gap:16px 0;margin-bottom:30px}
 .fb{height:48px;border-radius:14px;display:flex;align-items:center;justify-content:center;font-size:14px;font-weight:800;color:#0b1024;box-sizing:border-box}
 
 input.fi,textarea.fi{width:100%;outline:none;font-family:inherit;color:#0b1024}
 input.fi::placeholder,textarea.fi::placeholder{color:#6b7390}
-input.fi:focus,textarea.fi:focus{box-shadow:0 0 16px var(--c),inset 0 3px 5px rgba(11,16,36,.10)}
+input.fi:focus,textarea.fi:focus{box-shadow:0 0 0 3px rgba(43,92,255,.15)}
 .af{margin-left:8px;padding:1px 6px;border-radius:6px;background:#dcfce7;color:#047857;font-size:10px;font-weight:700}
 .tb{transition:transform .12s}
 #tabbar::-webkit-scrollbar{display:none}
-.tb.on,.tb:active{transform:translateY(6px)!important;filter:drop-shadow(0 1px 0 var(--d)) drop-shadow(0 3px 3px rgba(0,0,0,.35)) drop-shadow(0 0 7px var(--g))!important}
-.tb.on>div,.tb:active>div{box-shadow:inset 0 8px 12px rgba(0,0,0,.4),inset 0 -3px 6px rgba(255,255,255,.25)!important;filter:brightness(.88)}
+.tb.on,.tb:active{transform:translateY(6px)!important;filter:drop-shadow(0 1px 0 ${SIDEBAR_DARK}) drop-shadow(0 3px 3px rgba(0,0,0,.35))!important}
+.tb.on>div,.tb:active>div{box-shadow:inset 0 8px 12px rgba(0,0,0,.4),inset 0 -3px 6px rgba(255,255,255,.12)!important;filter:brightness(.9)}
 html{scroll-behavior:smooth}
 body{background:#fff}`;
+
+/* the 9 arrows in the top bar (all use the sidebar colour) */
+const TAB_ICON_PROPS = {
+  width: 20,
+  height: 20,
+  viewBox: "0 0 24 24",
+  fill: "none",
+  stroke: "#ffffff",
+  strokeWidth: 2,
+  strokeLinecap: "round" as const,
+  strokeLinejoin: "round" as const,
+  "aria-hidden": true,
+};
+const TABS: { href: string; label: string; icon: ReactNode }[] = [
+  { href: "#s0", label: "Upload CV", icon: <svg {...TAB_ICON_PROPS}><path d="M12 16V4M7 9l5-5 5 5M4 20h16" /></svg> },
+  { href: "#s1", label: "Profile Information", icon: <svg {...TAB_ICON_PROPS}><circle cx="12" cy="8" r="4" /><path d="M4 21c0-4 4-7 8-7s8 3 8 7" /></svg> },
+  { href: "#s2", label: "Education", icon: <svg {...TAB_ICON_PROPS}><path d="M2 9l10-5 10 5-10 5z" /><path d="M6 11v5c3 2 9 2 12 0v-5" /></svg> },
+  { href: "#s3", label: "Projects", icon: <svg {...TAB_ICON_PROPS}><path d="M3 6h7l2 2h9v11H3z" /></svg> },
+  { href: "#s4", label: "Work Experience", icon: <svg {...TAB_ICON_PROPS}><rect x="3" y="7" width="18" height="13" rx="2" /><path d="M9 7V4h6v3M3 13h18" /></svg> },
+  { href: "#s5", label: "Certifications", icon: <svg {...TAB_ICON_PROPS}><circle cx="12" cy="9" r="6" /><path d="M8.5 14L7 22l5-3 5 3-1.5-8" /></svg> },
+  { href: "#s6", label: "Skills", icon: <svg {...TAB_ICON_PROPS}><path d="M12 3l2.7 5.6 6.1.9-4.4 4.3 1 6.1L12 17l-5.4 2.9 1-6.1L3.2 9.5l6.1-.9z" /></svg> },
+  // { href: "#s7", label: "Cover Letter", icon: <svg {...TAB_ICON_PROPS}><rect x="3" y="5" width="18" height="14" rx="2" /><path d="M3 7l9 6 9-6" /></svg> },
+  // { href: "#s8", label: "CV Preview", icon: <svg {...TAB_ICON_PROPS}><path d="M2 12s4-7 10-7 10 7 10 7-4 7-10 7S2 12 2 12z" /><circle cx="12" cy="12" r="3" /></svg> },
+];
+const TAB_W = 164;
+const TAB_STEP = 154;
+const TAB_END_PAD = 620; // free space after the last arrow so it can scroll to the centre
+const TAB_ROW_W = TAB_START + (TABS.length - 1) * TAB_STEP + TAB_W + TAB_END_PAD;
 
 type NeonUpload = {
   uploading: boolean;
@@ -475,9 +550,15 @@ type NeonUpload = {
   onDrop: (e: DragEvent<HTMLDivElement>) => void;
 };
 
-function NeonTimelineForm({ upload, ctx }: { upload: NeonUpload; ctx: NeonCtxType }) {
+type NeonSubmit = {
+  submitting: boolean;
+  status: "idle" | "success" | "error";
+  message: string;
+  onSubmit: () => void;
+};
+
+function NeonTimelineForm({ upload, submit, ctx }: { upload: NeonUpload; submit: NeonSubmit; ctx: NeonCtxType }) {
   useEffect(() => {
-    const btn = document.getElementById("uptop");
     let last = -1;
 
     const ctr = (i: number) => {
@@ -496,11 +577,6 @@ function NeonTimelineForm({ upload, ctx }: { upload: NeonUpload; ctx: NeonCtxTyp
       if (k !== last) {
         last = k;
         ctr(k);
-      }
-      if (btn) {
-        btn.style.borderColor = NEON_COLORS[k];
-        btn.querySelector("svg")?.setAttribute("stroke", NEON_COLORS[k]);
-        btn.style.boxShadow = `0 5px 0 ${NEON_DARK[k]},0 10px 12px rgba(0,0,0,.18),0 0 16px ${NEON_COLORS[k]}`;
       }
     };
 
@@ -522,23 +598,27 @@ function NeonTimelineForm({ upload, ctx }: { upload: NeonUpload; ctx: NeonCtxTyp
     <NeonCtx.Provider value={ctx}>
       <style>{NEON_CSS}</style>
 <div id="s-top" style={{ width: "100%", minHeight: "100vh", background: "#ffffff", padding: "0 0 90px", boxSizing: "border-box" }}>
-<a id="uptop" href="#s-top" aria-label="Back to top" style={{ position: "fixed", right: "28px", bottom: "28px", zIndex: "50", width: "56px", height: "56px", borderRadius: "50%", display: "flex", alignItems: "center", justifyContent: "center", textDecoration: "none", cursor: "pointer", background: "#ffffff", border: "2.5px solid #22b8ff", boxSizing: "border-box", boxShadow: "0 5px 0 #0f5272,0 10px 12px rgba(0,0,0,.18),0 0 16px #22b8ff" }}><svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="#22b8ff" strokeWidth="2.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M12 19V5M5 12l7-7 7 7"/></svg></a>
+<a id="uptop" href="#s-top" aria-label="Back to top" style={{ position: "fixed", right: "28px", bottom: "28px", zIndex: "50", width: "56px", height: "56px", borderRadius: "50%", display: "flex", alignItems: "center", justifyContent: "center", textDecoration: "none", cursor: "pointer", background: "#ffffff", border: "2px solid " + BLUE, boxSizing: "border-box" }}><svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke={BLUE} strokeWidth="2.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M12 19V5M5 12l7-7 7 7"/></svg></a>
 <div id="tabbar" style={{ position: "sticky", top: "0", zIndex: "40", background: "#ffffff", height: "190px", overflowX: "auto", overflowY: "hidden", scrollbarWidth: "none" }}>
-<div style={{ position: "relative", width: "2640px", height: "190px" }}>
-<a href="#s0" className="tb" style={{ "--d": "#0f5272", "--g": "#22b8ff", display: "block", textDecoration: "none", cursor: "pointer", position: "absolute", left: "624px", top: "62px", width: "164px", height: "76px", filter: "drop-shadow(0 7px 0 #0f5272) drop-shadow(0 14px 9px rgba(0,0,0,.3)) drop-shadow(0 0 12px #22b8ff)" } as CSSProperties}><div style={{ width: "164px", height: "76px", background: "linear-gradient(180deg,#ffffffaa 0,#22b8ff 38%,#1780b2 100%)", clipPath: "polygon(0 0,88% 0,100% 50%,88% 100%,0 100%,12% 50%)", display: "flex", alignItems: "center", justifyContent: "center", gap: "4px", padding: "0 20px 0 26px", boxSizing: "border-box" }}><div style={{ flex: "none" }}><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#0b1024" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M12 16V4M7 9l5-5 5 5M4 20h16"/></svg></div><div style={{ fontSize: "12.5px", fontWeight: "700", lineHeight: "1.15", color: "#0b1024", textAlign: "left" }}>Upload CV</div></div></a>
-<a href="#s1" className="tb" style={{ "--d": "#223772", "--g": "#4d7bff", display: "block", textDecoration: "none", cursor: "pointer", position: "absolute", left: "778px", top: "62px", width: "164px", height: "76px", filter: "drop-shadow(0 7px 0 #223772) drop-shadow(0 14px 9px rgba(0,0,0,.3)) drop-shadow(0 0 12px #4d7bff)" } as CSSProperties}><div style={{ width: "164px", height: "76px", background: "linear-gradient(180deg,#ffffffaa 0,#4d7bff 38%,#3556b2 100%)", clipPath: "polygon(0 0,88% 0,100% 50%,88% 100%,0 100%,12% 50%)", display: "flex", alignItems: "center", justifyContent: "center", gap: "4px", padding: "0 20px 0 26px", boxSizing: "border-box" }}><div style={{ flex: "none" }}><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#0b1024" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><circle cx="12" cy="8" r="4"/><path d="M4 21c0-4 4-7 8-7s8 3 8 7"/></svg></div><div style={{ fontSize: "12.5px", fontWeight: "700", lineHeight: "1.15", color: "#0b1024", textAlign: "left" }}>Profile Information</div></div></a>
-<a href="#s2" className="tb" style={{ "--d": "#452972", "--g": "#9b5cff", display: "block", textDecoration: "none", cursor: "pointer", position: "absolute", left: "932px", top: "62px", width: "164px", height: "76px", filter: "drop-shadow(0 7px 0 #452972) drop-shadow(0 14px 9px rgba(0,0,0,.3)) drop-shadow(0 0 12px #9b5cff)" } as CSSProperties}><div style={{ width: "164px", height: "76px", background: "linear-gradient(180deg,#ffffffaa 0,#9b5cff 38%,#6c40b2 100%)", clipPath: "polygon(0 0,88% 0,100% 50%,88% 100%,0 100%,12% 50%)", display: "flex", alignItems: "center", justifyContent: "center", gap: "4px", padding: "0 20px 0 26px", boxSizing: "border-box" }}><div style={{ flex: "none" }}><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#0b1024" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M2 9l10-5 10 5-10 5z"/><path d="M6 11v5c3 2 9 2 12 0v-5"/></svg></div><div style={{ fontSize: "12.5px", fontWeight: "700", lineHeight: "1.15", color: "#0b1024", textAlign: "left" }}>Education</div></div></a>
-<a href="#s3" className="tb" style={{ "--d": "#721360", "--g": "#ff2bd6", display: "block", textDecoration: "none", cursor: "pointer", position: "absolute", left: "1086px", top: "62px", width: "164px", height: "76px", filter: "drop-shadow(0 7px 0 #721360) drop-shadow(0 14px 9px rgba(0,0,0,.3)) drop-shadow(0 0 12px #ff2bd6)" } as CSSProperties}><div style={{ width: "164px", height: "76px", background: "linear-gradient(180deg,#ffffffaa 0,#ff2bd6 38%,#b21e95 100%)", clipPath: "polygon(0 0,88% 0,100% 50%,88% 100%,0 100%,12% 50%)", display: "flex", alignItems: "center", justifyContent: "center", gap: "4px", padding: "0 20px 0 26px", boxSizing: "border-box" }}><div style={{ flex: "none" }}><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#0b1024" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M3 6h7l2 2h9v11H3z"/></svg></div><div style={{ fontSize: "12.5px", fontWeight: "700", lineHeight: "1.15", color: "#0b1024", textAlign: "left" }}>Projects</div></div></a>
-<a href="#s4" className="tb" style={{ "--d": "#721b31", "--g": "#ff3d6e", display: "block", textDecoration: "none", cursor: "pointer", position: "absolute", left: "1240px", top: "62px", width: "164px", height: "76px", filter: "drop-shadow(0 7px 0 #721b31) drop-shadow(0 14px 9px rgba(0,0,0,.3)) drop-shadow(0 0 12px #ff3d6e)" } as CSSProperties}><div style={{ width: "164px", height: "76px", background: "linear-gradient(180deg,#ffffffaa 0,#ff3d6e 38%,#b22a4d 100%)", clipPath: "polygon(0 0,88% 0,100% 50%,88% 100%,0 100%,12% 50%)", display: "flex", alignItems: "center", justifyContent: "center", gap: "4px", padding: "0 20px 0 26px", boxSizing: "border-box" }}><div style={{ flex: "none" }}><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#0b1024" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><rect x="3" y="7" width="18" height="13" rx="2"/><path d="M9 7V4h6v3M3 13h18"/></svg></div><div style={{ fontSize: "12.5px", fontWeight: "700", lineHeight: "1.15", color: "#0b1024", textAlign: "left" }}>Work Experience</div></div></a>
-<a href="#s5" className="tb" style={{ "--d": "#723e0d", "--g": "#ff8a1f", display: "block", textDecoration: "none", cursor: "pointer", position: "absolute", left: "1394px", top: "62px", width: "164px", height: "76px", filter: "drop-shadow(0 7px 0 #723e0d) drop-shadow(0 14px 9px rgba(0,0,0,.3)) drop-shadow(0 0 12px #ff8a1f)" } as CSSProperties}><div style={{ width: "164px", height: "76px", background: "linear-gradient(180deg,#ffffffaa 0,#ff8a1f 38%,#b26015 100%)", clipPath: "polygon(0 0,88% 0,100% 50%,88% 100%,0 100%,12% 50%)", display: "flex", alignItems: "center", justifyContent: "center", gap: "4px", padding: "0 20px 0 26px", boxSizing: "border-box" }}><div style={{ flex: "none" }}><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#0b1024" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><circle cx="12" cy="9" r="6"/><path d="M8.5 14L7 22l5-3 5 3-1.5-8"/></svg></div><div style={{ fontSize: "12.5px", fontWeight: "700", lineHeight: "1.15", color: "#0b1024", textAlign: "left" }}>Certifications</div></div></a>
-<a href="#s6" className="tb" style={{ "--d": "#6c5700", "--g": "#f2c200", display: "block", textDecoration: "none", cursor: "pointer", position: "absolute", left: "1548px", top: "62px", width: "164px", height: "76px", filter: "drop-shadow(0 7px 0 #6c5700) drop-shadow(0 14px 9px rgba(0,0,0,.3)) drop-shadow(0 0 12px #f2c200)" } as CSSProperties}><div style={{ width: "164px", height: "76px", background: "linear-gradient(180deg,#ffffffaa 0,#f2c200 38%,#a98700 100%)", clipPath: "polygon(0 0,88% 0,100% 50%,88% 100%,0 100%,12% 50%)", display: "flex", alignItems: "center", justifyContent: "center", gap: "4px", padding: "0 20px 0 26px", boxSizing: "border-box" }}><div style={{ flex: "none" }}><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#0b1024" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M12 3l2.7 5.6 6.1.9-4.4 4.3 1 6.1L12 17l-5.4 2.9 1-6.1L3.2 9.5l6.1-.9z"/></svg></div><div style={{ fontSize: "12.5px", fontWeight: "700", lineHeight: "1.15", color: "#0b1024", textAlign: "left" }}>Skills</div></div></a>
-<a href="#s7" className="tb" style={{ "--d": "#38630d", "--g": "#7ddc1f", display: "block", textDecoration: "none", cursor: "pointer", position: "absolute", left: "1702px", top: "62px", width: "164px", height: "76px", filter: "drop-shadow(0 7px 0 #38630d) drop-shadow(0 14px 9px rgba(0,0,0,.3)) drop-shadow(0 0 12px #7ddc1f)" } as CSSProperties}><div style={{ width: "164px", height: "76px", background: "linear-gradient(180deg,#ffffffaa 0,#7ddc1f 38%,#579a15 100%)", clipPath: "polygon(0 0,88% 0,100% 50%,88% 100%,0 100%,12% 50%)", display: "flex", alignItems: "center", justifyContent: "center", gap: "4px", padding: "0 20px 0 26px", boxSizing: "border-box" }}><div style={{ flex: "none" }}><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#0b1024" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="M3 7l9 6 9-6"/></svg></div><div style={{ fontSize: "12.5px", fontWeight: "700", lineHeight: "1.15", color: "#0b1024", textAlign: "left" }}>Cover Letter</div></div></a>
-<a href="#s8" className="tb" style={{ "--d": "#006040", "--g": "#00d68f", display: "block", textDecoration: "none", cursor: "pointer", position: "absolute", left: "1856px", top: "62px", width: "164px", height: "76px", filter: "drop-shadow(0 7px 0 #006040) drop-shadow(0 14px 9px rgba(0,0,0,.3)) drop-shadow(0 0 12px #00d68f)" } as CSSProperties}><div style={{ width: "164px", height: "76px", background: "linear-gradient(180deg,#ffffffaa 0,#00d68f 38%,#009564 100%)", clipPath: "polygon(0 0,88% 0,100% 50%,88% 100%,0 100%,12% 50%)", display: "flex", alignItems: "center", justifyContent: "center", gap: "4px", padding: "0 20px 0 26px", boxSizing: "border-box" }}><div style={{ flex: "none" }}><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#0b1024" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M2 12s4-7 10-7 10 7 10 7-4 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/></svg></div><div style={{ fontSize: "12.5px", fontWeight: "700", lineHeight: "1.15", color: "#0b1024", textAlign: "left" }}>CV Preview</div></div></a>
+<div style={{ position: "relative", width: TAB_ROW_W + "px", height: "190px" }}>
+{TABS.map((t, i) => (
+  <a
+    key={t.href}
+    href={t.href}
+    className="tb"
+    style={{ display: "block", textDecoration: "none", cursor: "pointer", position: "absolute", left: TAB_START + i * TAB_STEP + "px", top: "62px", width: TAB_W + "px", height: "76px", filter: `drop-shadow(0 7px 0 ${SIDEBAR_DARK}) drop-shadow(0 14px 9px rgba(0,0,0,.3))` }}
+  >
+    <div style={{ width: TAB_W + "px", height: "76px", background: `linear-gradient(180deg,#1c2256 0,${SIDEBAR_COLOR} 38%,#080c26 100%)`, clipPath: "polygon(0 0,88% 0,100% 50%,88% 100%,0 100%,12% 50%)", display: "flex", alignItems: "center", justifyContent: "center", gap: "4px", padding: "0 20px 0 26px", boxSizing: "border-box" }}>
+      <div style={{ flex: "none" }}>{t.icon}</div>
+      <div style={{ fontSize: "12.5px", fontWeight: "700", lineHeight: "1.15", color: "#ffffff", textAlign: "left" }}>{t.label}</div>
+    </div>
+  </a>
+))}
 </div></div>
-<div style={{ width: "640px", margin: "28px auto 0", boxSizing: "border-box", padding: "34px 36px", borderRadius: "24px", background: "linear-gradient(180deg,#ffffff,#f7f8fd)", border: "1.5px solid #4d7bff", borderLeftColor: "#ffffff", borderRightColor: "#ffffff", boxShadow: "0 8px 0 #223772,0 18px 28px rgba(0,0,0,.18),0 -8px 22px -8px #4d7bff" }}>
+<div style={{ width: "640px", margin: "28px auto 0", boxSizing: "border-box", padding: "34px 36px", borderRadius: "24px", background: "#ffffff", border: "1.5px solid " + BLUE }}>
 <div style={{ fontSize: "24px", fontWeight: "800", color: "#0b1024", marginLeft: "4px" }}>Build your CV</div>
 <div style={{ fontSize: "13px", color: "#6b7390", margin: "4px 0 26px 4px" }}>Complete every section below · 9 steps in one form</div>
-<div id="s0" style={{ scrollMarginTop: "210px", marginTop: "0px" }}><div style={{ display: "flex", alignItems: "center", gap: "14px", margin: "0 0 20px" }}><div style={{ flex: "none", width: "46px", height: "46px", borderRadius: "50%", background: "linear-gradient(180deg,#ffffffaa 0,#22b8ff 38%,#1780b2 100%)", boxShadow: "0 4px 0 #0f5272,0 0 14px #22b8ff", display: "flex", alignItems: "center", justifyContent: "center" }}><svg width="23" height="23" viewBox="0 0 24 24" fill="none" stroke="#0b1024" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M12 16V4M7 9l5-5 5 5M4 20h16"/></svg></div><div><div style={{ fontSize: "19px", fontWeight: "800", color: "#0b1024" }}>Upload CV</div><div style={{ fontSize: "12px", color: "#6b7390", marginTop: "2px" }}>Step 1 of 9 · Start with your existing CV</div></div></div><div className="sh" style={{ "--c": "#22b8ff" } as CSSProperties}>Upload file<i></i></div>
+<div id="s0" style={{ scrollMarginTop: "210px", marginTop: "0px" }}><div style={{ display: "flex", alignItems: "center", gap: "14px", margin: "0 0 20px" }}><div style={{ flex: "none", width: "46px", height: "46px", borderRadius: "50%", background: "#ffffff", border: "1.5px solid " + BLUE, boxSizing: "border-box", display: "flex", alignItems: "center", justifyContent: "center" }}><svg width="23" height="23" viewBox="0 0 24 24" fill="none" stroke={BLUE} strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M12 16V4M7 9l5-5 5 5M4 20h16"/></svg></div><div><div style={{ fontSize: "19px", fontWeight: "800", color: "#0b1024" }}>Upload CV</div><div style={{ fontSize: "12px", color: "#6b7390", marginTop: "2px" }}>Step 1 of 9 · Start with your existing CV</div></div></div><div className="sh" style={{ "--c": "#22b8ff" } as CSSProperties}>Upload file<i></i></div>
 <div className="sg">
 <div
   onClick={() => !upload.uploading && upload.onPick()}
@@ -549,9 +629,9 @@ function NeonTimelineForm({ upload, ctx }: { upload: NeonUpload; ctx: NeonCtxTyp
   role="button"
   tabIndex={0}
   onKeyDown={(e) => { if ((e.key === "Enter" || e.key === " ") && !upload.uploading) upload.onPick(); }}
-  style={{ height: "190px", borderRadius: "16px", border: "2px dashed " + (upload.error ? "#ff3d6e" : "#22b8ff"), background: upload.dragActive ? "#eaf7ff" : "linear-gradient(180deg,#f3f5fb,#fff)", boxShadow: "0 0 12px #22b8ff, inset 0 3px 6px rgba(11,16,36,.08)", display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", gap: "8px", cursor: upload.uploading ? "progress" : "pointer", textAlign: "center", padding: "0 16px", boxSizing: "border-box" }}
+  style={{ height: "190px", borderRadius: "16px", border: "2px dashed " + (upload.error ? "#ff3d6e" : BLUE), background: upload.dragActive ? "#eef3ff" : "#ffffff", display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", gap: "8px", cursor: upload.uploading ? "progress" : "pointer", textAlign: "center", padding: "0 16px", boxSizing: "border-box" }}
 >
-  <div style={{ width: "54px", height: "54px", borderRadius: "50%", background: "linear-gradient(180deg,#ffffffaa 0,#22b8ff 38%,#1780b2 100%)", boxShadow: "0 4px 0 #0f5272,0 0 14px #22b8ff", display: "flex", alignItems: "center", justifyContent: "center" }}><svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="#0b1024" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M12 16V4M7 9l5-5 5 5M4 20h16"/></svg></div>
+  <div style={{ width: "54px", height: "54px", borderRadius: "50%", background: "#ffffff", border: "1.5px solid " + BLUE, boxSizing: "border-box", display: "flex", alignItems: "center", justifyContent: "center" }}><svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke={BLUE} strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M12 16V4M7 9l5-5 5 5M4 20h16"/></svg></div>
   {upload.uploading ? (
     <>
       <div style={{ fontSize: "15px", fontWeight: 800, color: "#0b1024" }}>Reading your CV...</div>
@@ -605,7 +685,7 @@ function NeonTimelineForm({ upload, ctx }: { upload: NeonUpload; ctx: NeonCtxTyp
 <div className="sg">
 <Fld id="s0_17" label="Notes about this CV" c="#22b8ff" ph="Anything the parser should know, e.g. career gap, name change..." h={90} />
 </div>
-</div><div id="s1" style={{ scrollMarginTop: "210px", marginTop: "30px" }}><div style={{ display: "flex", alignItems: "center", gap: "14px", margin: "0 0 20px" }}><div style={{ flex: "none", width: "46px", height: "46px", borderRadius: "50%", background: "linear-gradient(180deg,#ffffffaa 0,#4d7bff 38%,#3556b2 100%)", boxShadow: "0 4px 0 #223772,0 0 14px #4d7bff", display: "flex", alignItems: "center", justifyContent: "center" }}><svg width="23" height="23" viewBox="0 0 24 24" fill="none" stroke="#0b1024" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><circle cx="12" cy="8" r="4"/><path d="M4 21c0-4 4-7 8-7s8 3 8 7"/></svg></div><div><div style={{ fontSize: "19px", fontWeight: "800", color: "#0b1024" }}>Profile Information</div><div style={{ fontSize: "12px", color: "#6b7390", marginTop: "2px" }}>Step 2 of 9 · Tell us about yourself</div></div></div><div className="sh" style={{ "--c": "#4d7bff" } as CSSProperties}>Personal details<i></i></div>
+</div><div id="s1" style={{ scrollMarginTop: "210px", marginTop: "30px" }}><div style={{ display: "flex", alignItems: "center", gap: "14px", margin: "0 0 20px" }}><div style={{ flex: "none", width: "46px", height: "46px", borderRadius: "50%", background: "#ffffff", border: "1.5px solid " + BLUE, boxSizing: "border-box", display: "flex", alignItems: "center", justifyContent: "center" }}><svg width="23" height="23" viewBox="0 0 24 24" fill="none" stroke={BLUE} strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><circle cx="12" cy="8" r="4"/><path d="M4 21c0-4 4-7 8-7s8 3 8 7"/></svg></div><div><div style={{ fontSize: "19px", fontWeight: "800", color: "#0b1024" }}>Profile Information</div><div style={{ fontSize: "12px", color: "#6b7390", marginTop: "2px" }}>Step 2 of 9 · Tell us about yourself</div></div></div><div className="sh" style={{ "--c": "#4d7bff" } as CSSProperties}>Personal details<i></i></div>
 <div className="sg">
 <Fld id="s1_0" label="Full name" c="#4d7bff" ph="Jane Doe" />
 <Fld id="s1_1" label="Headline" c="#4d7bff" ph="Product Designer" />
@@ -663,7 +743,7 @@ function NeonTimelineForm({ upload, ctx }: { upload: NeonUpload; ctx: NeonCtxTyp
 <Fld id="s1_29" label="Dribbble" c="#4d7bff" ph="dribbble.com/janedoe" />
 <Fld id="s1_30" label="Medium" c="#4d7bff" ph="medium.com/@janedoe" />
 </div>
-</div><div id="s2" style={{ scrollMarginTop: "210px", marginTop: "30px" }}><div style={{ display: "flex", alignItems: "center", gap: "14px", margin: "0 0 20px" }}><div style={{ flex: "none", width: "46px", height: "46px", borderRadius: "50%", background: "linear-gradient(180deg,#ffffffaa 0,#9b5cff 38%,#6c40b2 100%)", boxShadow: "0 4px 0 #452972,0 0 14px #9b5cff", display: "flex", alignItems: "center", justifyContent: "center" }}><svg width="23" height="23" viewBox="0 0 24 24" fill="none" stroke="#0b1024" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M2 9l10-5 10 5-10 5z"/><path d="M6 11v5c3 2 9 2 12 0v-5"/></svg></div><div><div style={{ fontSize: "19px", fontWeight: "800", color: "#0b1024" }}>Education</div><div style={{ fontSize: "12px", color: "#6b7390", marginTop: "2px" }}>Step 3 of 9 · Your academic background</div></div></div><div className="sh" style={{ "--c": "#9b5cff" } as CSSProperties}>Degree<i></i></div>
+</div><div id="s2" style={{ scrollMarginTop: "210px", marginTop: "30px" }}><div style={{ display: "flex", alignItems: "center", gap: "14px", margin: "0 0 20px" }}><div style={{ flex: "none", width: "46px", height: "46px", borderRadius: "50%", background: "#ffffff", border: "1.5px solid " + BLUE, boxSizing: "border-box", display: "flex", alignItems: "center", justifyContent: "center" }}><svg width="23" height="23" viewBox="0 0 24 24" fill="none" stroke={BLUE} strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M2 9l10-5 10 5-10 5z"/><path d="M6 11v5c3 2 9 2 12 0v-5"/></svg></div><div><div style={{ fontSize: "19px", fontWeight: "800", color: "#0b1024" }}>Education</div><div style={{ fontSize: "12px", color: "#6b7390", marginTop: "2px" }}>Step 3 of 9 · Your academic background</div></div></div><div className="sh" style={{ "--c": "#9b5cff" } as CSSProperties}>Degree<i></i></div>
 <div className="sg">
 <Fld id="s2_0" label="Institution" c="#9b5cff" ph="University of Dhaka" />
 <Fld id="s2_1" label="Degree" c="#9b5cff" ph="Bachelor of Science" />
@@ -712,7 +792,7 @@ function NeonTimelineForm({ upload, ctx }: { upload: NeonUpload; ctx: NeonCtxTyp
 <Fld id="s2_23" label="Volunteering" c="#9b5cff" ph="Teach For Bangladesh" />
 <Fld id="s2_24" label="Other academic notes" c="#9b5cff" ph="Scholarships, exchange programs, publications..." h={90} />
 </div>
-</div><div id="s3" style={{ scrollMarginTop: "210px", marginTop: "30px" }}><div style={{ display: "flex", alignItems: "center", gap: "14px", margin: "0 0 20px" }}><div style={{ flex: "none", width: "46px", height: "46px", borderRadius: "50%", background: "linear-gradient(180deg,#ffffffaa 0,#ff2bd6 38%,#b21e95 100%)", boxShadow: "0 4px 0 #721360,0 0 14px #ff2bd6", display: "flex", alignItems: "center", justifyContent: "center" }}><svg width="23" height="23" viewBox="0 0 24 24" fill="none" stroke="#0b1024" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M3 6h7l2 2h9v11H3z"/></svg></div><div><div style={{ fontSize: "19px", fontWeight: "800", color: "#0b1024" }}>Projects</div><div style={{ fontSize: "12px", color: "#6b7390", marginTop: "2px" }}>Step 4 of 9 · Show what you have built</div></div></div><div className="sh" style={{ "--c": "#ff2bd6" } as CSSProperties}>Project info<i></i></div>
+</div><div id="s3" style={{ scrollMarginTop: "210px", marginTop: "30px" }}><div style={{ display: "flex", alignItems: "center", gap: "14px", margin: "0 0 20px" }}><div style={{ flex: "none", width: "46px", height: "46px", borderRadius: "50%", background: "#ffffff", border: "1.5px solid " + BLUE, boxSizing: "border-box", display: "flex", alignItems: "center", justifyContent: "center" }}><svg width="23" height="23" viewBox="0 0 24 24" fill="none" stroke={BLUE} strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M3 6h7l2 2h9v11H3z"/></svg></div><div><div style={{ fontSize: "19px", fontWeight: "800", color: "#0b1024" }}>Projects</div><div style={{ fontSize: "12px", color: "#6b7390", marginTop: "2px" }}>Step 4 of 9 · Show what you have built</div></div></div><div className="sh" style={{ "--c": "#ff2bd6" } as CSSProperties}>Project info<i></i></div>
 <div className="sg">
 <Fld id="s3_0" label="Project title" c="#ff2bd6" ph="Neon CV Builder" />
 <Fld id="s3_1" label="Your role" c="#ff2bd6" ph="Lead Developer" />
@@ -761,7 +841,7 @@ function NeonTimelineForm({ upload, ctx }: { upload: NeonUpload; ctx: NeonCtxTyp
 <Fld id="s3_23" label="Awards or recognition" c="#ff2bd6" ph="Best Product 2023" />
 <Fld id="s3_24" label="Lessons learned" c="#ff2bd6" ph="What went well and what you would do differently..." h={90} />
 </div>
-</div><div id="s4" style={{ scrollMarginTop: "210px", marginTop: "30px" }}><div style={{ display: "flex", alignItems: "center", gap: "14px", margin: "0 0 20px" }}><div style={{ flex: "none", width: "46px", height: "46px", borderRadius: "50%", background: "linear-gradient(180deg,#ffffffaa 0,#ff3d6e 38%,#b22a4d 100%)", boxShadow: "0 4px 0 #721b31,0 0 14px #ff3d6e", display: "flex", alignItems: "center", justifyContent: "center" }}><svg width="23" height="23" viewBox="0 0 24 24" fill="none" stroke="#0b1024" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><rect x="3" y="7" width="18" height="13" rx="2"/><path d="M9 7V4h6v3M3 13h18"/></svg></div><div><div style={{ fontSize: "19px", fontWeight: "800", color: "#0b1024" }}>Work Experience</div><div style={{ fontSize: "12px", color: "#6b7390", marginTop: "2px" }}>Step 5 of 9 · Where you have worked</div></div></div><div className="sh" style={{ "--c": "#ff3d6e" } as CSSProperties}>Position<i></i></div>
+</div><div id="s4" style={{ scrollMarginTop: "210px", marginTop: "30px" }}><div style={{ display: "flex", alignItems: "center", gap: "14px", margin: "0 0 20px" }}><div style={{ flex: "none", width: "46px", height: "46px", borderRadius: "50%", background: "#ffffff", border: "1.5px solid " + BLUE, boxSizing: "border-box", display: "flex", alignItems: "center", justifyContent: "center" }}><svg width="23" height="23" viewBox="0 0 24 24" fill="none" stroke={BLUE} strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><rect x="3" y="7" width="18" height="13" rx="2"/><path d="M9 7V4h6v3M3 13h18"/></svg></div><div><div style={{ fontSize: "19px", fontWeight: "800", color: "#0b1024" }}>Work Experience</div><div style={{ fontSize: "12px", color: "#6b7390", marginTop: "2px" }}>Step 5 of 9 · Where you have worked</div></div></div><div className="sh" style={{ "--c": "#ff3d6e" } as CSSProperties}>Position<i></i></div>
 <div className="sg">
 <Fld id="s4_0" label="Job title" c="#ff3d6e" ph="Senior Product Designer" />
 <Fld id="s4_1" label="Company" c="#ff3d6e" ph="Acme Inc." />
@@ -811,7 +891,7 @@ function NeonTimelineForm({ upload, ctx }: { upload: NeonUpload; ctx: NeonCtxTyp
 <Fld id="s4_24" label="Key tools" c="#ff3d6e" ph="Figma, Jira, Notion" />
 <Fld id="s4_25" label="Major accomplishments" c="#ff3d6e" ph="Shipped 3 products, reduced churn by 14%..." h={90} />
 </div>
-</div><div id="s5" style={{ scrollMarginTop: "210px", marginTop: "30px" }}><div style={{ display: "flex", alignItems: "center", gap: "14px", margin: "0 0 20px" }}><div style={{ flex: "none", width: "46px", height: "46px", borderRadius: "50%", background: "linear-gradient(180deg,#ffffffaa 0,#ff8a1f 38%,#b26015 100%)", boxShadow: "0 4px 0 #723e0d,0 0 14px #ff8a1f", display: "flex", alignItems: "center", justifyContent: "center" }}><svg width="23" height="23" viewBox="0 0 24 24" fill="none" stroke="#0b1024" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><circle cx="12" cy="9" r="6"/><path d="M8.5 14L7 22l5-3 5 3-1.5-8"/></svg></div><div><div style={{ fontSize: "19px", fontWeight: "800", color: "#0b1024" }}>Certifications</div><div style={{ fontSize: "12px", color: "#6b7390", marginTop: "2px" }}>Step 6 of 9 · Licences and credentials</div></div></div><div className="sh" style={{ "--c": "#ff8a1f" } as CSSProperties}>Certificate<i></i></div>
+</div><div id="s5" style={{ scrollMarginTop: "210px", marginTop: "30px" }}><div style={{ display: "flex", alignItems: "center", gap: "14px", margin: "0 0 20px" }}><div style={{ flex: "none", width: "46px", height: "46px", borderRadius: "50%", background: "#ffffff", border: "1.5px solid " + BLUE, boxSizing: "border-box", display: "flex", alignItems: "center", justifyContent: "center" }}><svg width="23" height="23" viewBox="0 0 24 24" fill="none" stroke={BLUE} strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><circle cx="12" cy="9" r="6"/><path d="M8.5 14L7 22l5-3 5 3-1.5-8"/></svg></div><div><div style={{ fontSize: "19px", fontWeight: "800", color: "#0b1024" }}>Certifications</div><div style={{ fontSize: "12px", color: "#6b7390", marginTop: "2px" }}>Step 6 of 9 · Licences and credentials</div></div></div><div className="sh" style={{ "--c": "#ff8a1f" } as CSSProperties}>Certificate<i></i></div>
 <div className="sg">
 <Fld id="s5_0" label="Certification name" c="#ff8a1f" ph="AWS Certified Developer" />
 <Fld id="s5_1" label="Issuing organisation" c="#ff8a1f" ph="Amazon Web Services" />
@@ -856,7 +936,7 @@ function NeonTimelineForm({ upload, ctx }: { upload: NeonUpload; ctx: NeonCtxTyp
 <Fld id="s5_19" label="Continuing education credits" c="#ff8a1f" ph="20 CPE" />
 <Fld id="s5_20" label="Certificate status" c="#ff8a1f" ph="Active" />
 </div>
-</div><div id="s6" style={{ scrollMarginTop: "210px", marginTop: "30px" }}><div style={{ display: "flex", alignItems: "center", gap: "14px", margin: "0 0 20px" }}><div style={{ flex: "none", width: "46px", height: "46px", borderRadius: "50%", background: "linear-gradient(180deg,#ffffffaa 0,#f2c200 38%,#a98700 100%)", boxShadow: "0 4px 0 #6c5700,0 0 14px #f2c200", display: "flex", alignItems: "center", justifyContent: "center" }}><svg width="23" height="23" viewBox="0 0 24 24" fill="none" stroke="#0b1024" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M12 3l2.7 5.6 6.1.9-4.4 4.3 1 6.1L12 17l-5.4 2.9 1-6.1L3.2 9.5l6.1-.9z"/></svg></div><div><div style={{ fontSize: "19px", fontWeight: "800", color: "#0b1024" }}>Skills</div><div style={{ fontSize: "12px", color: "#6b7390", marginTop: "2px" }}>Step 7 of 9 · What you are good at</div></div></div><div className="sh" style={{ "--c": "#f2c200" } as CSSProperties}>Technical skills<i></i></div>
+</div><div id="s6" style={{ scrollMarginTop: "210px", marginTop: "30px" }}><div style={{ display: "flex", alignItems: "center", gap: "14px", margin: "0 0 20px" }}><div style={{ flex: "none", width: "46px", height: "46px", borderRadius: "50%", background: "#ffffff", border: "1.5px solid " + BLUE, boxSizing: "border-box", display: "flex", alignItems: "center", justifyContent: "center" }}><svg width="23" height="23" viewBox="0 0 24 24" fill="none" stroke={BLUE} strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M12 3l2.7 5.6 6.1.9-4.4 4.3 1 6.1L12 17l-5.4 2.9 1-6.1L3.2 9.5l6.1-.9z"/></svg></div><div><div style={{ fontSize: "19px", fontWeight: "800", color: "#0b1024" }}>Skills</div><div style={{ fontSize: "12px", color: "#6b7390", marginTop: "2px" }}>Step 7 of 9 · What you are good at</div></div></div><div className="sh" style={{ "--c": "#f2c200" } as CSSProperties}>Technical skills<i></i></div>
 <div className="sg">
 <Fld id="s6_0" label="Skill" c="#f2c200" ph="JavaScript" />
 <Fld id="s6_1" label="Proficiency" c="#f2c200" ph="Expert" />
@@ -911,7 +991,7 @@ function NeonTimelineForm({ upload, ctx }: { upload: NeonUpload; ctx: NeonCtxTyp
 <Fld id="s6_26" label="Third language" c="#f2c200" ph="Hindi" />
 <Fld id="s6_27" label="Proficiency level" c="#f2c200" ph="Conversational" />
 </div>
-</div><div id="s7" style={{ scrollMarginTop: "210px", marginTop: "30px" }}><div style={{ display: "flex", alignItems: "center", gap: "14px", margin: "0 0 20px" }}><div style={{ flex: "none", width: "46px", height: "46px", borderRadius: "50%", background: "linear-gradient(180deg,#ffffffaa 0,#7ddc1f 38%,#579a15 100%)", boxShadow: "0 4px 0 #38630d,0 0 14px #7ddc1f", display: "flex", alignItems: "center", justifyContent: "center" }}><svg width="23" height="23" viewBox="0 0 24 24" fill="none" stroke="#0b1024" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="M3 7l9 6 9-6"/></svg></div><div><div style={{ fontSize: "19px", fontWeight: "800", color: "#0b1024" }}>Cover Letter</div><div style={{ fontSize: "12px", color: "#6b7390", marginTop: "2px" }}>Step 8 of 9 · Introduce yourself to employers</div></div></div><div className="sh" style={{ "--c": "#7ddc1f" } as CSSProperties}>Recipient<i></i></div>
+{/* </div><div id="s7" style={{ scrollMarginTop: "210px", marginTop: "30px" }}><div style={{ display: "flex", alignItems: "center", gap: "14px", margin: "0 0 20px" }}><div style={{ flex: "none", width: "46px", height: "46px", borderRadius: "50%", background: "#ffffff", border: "1.5px solid " + BLUE, boxSizing: "border-box", display: "flex", alignItems: "center", justifyContent: "center" }}><svg width="23" height="23" viewBox="0 0 24 24" fill="none" stroke={BLUE} strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="M3 7l9 6 9-6"/></svg></div><div><div style={{ fontSize: "19px", fontWeight: "800", color: "#0b1024" }}>Cover Letter</div><div style={{ fontSize: "12px", color: "#6b7390", marginTop: "2px" }}>Step 8 of 9 · Introduce yourself to employers</div></div></div><div className="sh" style={{ "--c": "#7ddc1f" } as CSSProperties}>Recipient<i></i></div> */}
 <div className="sg">
 <Fld id="s7_0" label="Hiring manager name" c="#7ddc1f" ph="Mr. John Smith" />
 <Fld id="s7_1" label="Company name" c="#7ddc1f" ph="Acme Inc." />
@@ -959,9 +1039,9 @@ function NeonTimelineForm({ upload, ctx }: { upload: NeonUpload; ctx: NeonCtxTyp
 <Fld id="s7_22" label="Key achievement 2" c="#7ddc1f" ph="Led a team of 5 to launch a design system..." h={90} />
 <Fld id="s7_23" label="Why this company" c="#7ddc1f" ph="Mission and product culture" />
 </div>
-</div><div id="s8" style={{ scrollMarginTop: "210px", marginTop: "30px" }}><div style={{ display: "flex", alignItems: "center", gap: "14px", margin: "0 0 20px" }}><div style={{ flex: "none", width: "46px", height: "46px", borderRadius: "50%", background: "linear-gradient(180deg,#ffffffaa 0,#00d68f 38%,#009564 100%)", boxShadow: "0 4px 0 #006040,0 0 14px #00d68f", display: "flex", alignItems: "center", justifyContent: "center" }}><svg width="23" height="23" viewBox="0 0 24 24" fill="none" stroke="#0b1024" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M2 12s4-7 10-7 10 7 10 7-4 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/></svg></div><div><div style={{ fontSize: "19px", fontWeight: "800", color: "#0b1024" }}>CV Preview</div><div style={{ fontSize: "12px", color: "#6b7390", marginTop: "2px" }}>Step 9 of 9 · Review and download</div></div></div><div className="sh" style={{ "--c": "#00d68f" } as CSSProperties}>Preview<i></i></div>
+{/* </div><div id="s8" style={{ scrollMarginTop: "210px", marginTop: "30px" }}><div style={{ display: "flex", alignItems: "center", gap: "14px", margin: "0 0 20px" }}><div style={{ flex: "none", width: "46px", height: "46px", borderRadius: "50%", background: "#ffffff", border: "1.5px solid " + BLUE, boxSizing: "border-box", display: "flex", alignItems: "center", justifyContent: "center" }}><svg width="23" height="23" viewBox="0 0 24 24" fill="none" stroke={BLUE} strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M2 12s4-7 10-7 10 7 10 7-4 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/></svg></div><div><div style={{ fontSize: "19px", fontWeight: "800", color: "#0b1024" }}>CV Preview</div><div style={{ fontSize: "12px", color: "#6b7390", marginTop: "2px" }}>Step 9 of 9 · Review and download</div></div></div><div className="sh" style={{ "--c": "#00d68f" } as CSSProperties}>Preview<i></i></div> */}
 <div className="sg">
-<div style={{ height: "330px", borderRadius: "16px", background: "#f3f5fb", boxShadow: "inset 0 3px 8px rgba(11,16,36,.10),0 0 12px #00d68f", border: "1.5px solid #00d68f", display: "flex", alignItems: "center", justifyContent: "center" }}><div style={{ width: "230px", height: "290px", background: "#fff", borderRadius: "6px", boxShadow: "0 6px 0 #006040,0 12px 16px rgba(0,0,0,.2),0 0 16px #00d68f", padding: "22px", boxSizing: "border-box" }}><div style={{ height: "14px", width: "55%", borderRadius: "4px", background: "linear-gradient(90deg,#00d68f,#9b5cff)" }}></div><div style={{ height: "8px", width: "35%", borderRadius: "4px", background: "#c9cfe4", marginTop: "8px" }}></div><div style={{ height: "8px", borderRadius: "4px", background: "#dfe3f0", width: "90%", marginTop: "10px" }}></div><div style={{ height: "8px", borderRadius: "4px", background: "#dfe3f0", width: "75%", marginTop: "10px" }}></div><div style={{ height: "8px", borderRadius: "4px", background: "#dfe3f0", width: "85%", marginTop: "10px" }}></div><div style={{ height: "8px", borderRadius: "4px", background: "#dfe3f0", width: "60%", marginTop: "10px" }}></div><div style={{ height: "8px", borderRadius: "4px", background: "#dfe3f0", width: "80%", marginTop: "10px" }}></div><div style={{ height: "8px", borderRadius: "4px", background: "#dfe3f0", width: "70%", marginTop: "10px" }}></div><div style={{ height: "8px", borderRadius: "4px", background: "#dfe3f0", width: "88%", marginTop: "10px" }}></div><div style={{ height: "8px", borderRadius: "4px", background: "#dfe3f0", width: "55%", marginTop: "10px" }}></div></div></div>
+<div style={{ height: "330px", borderRadius: "16px", background: "#f3f5fb", border: "1.5px solid " + BLUE, display: "flex", alignItems: "center", justifyContent: "center" }}><div style={{ width: "230px", height: "290px", background: "#fff", borderRadius: "6px", boxShadow: "0 2px 8px rgba(0,0,0,.12)", padding: "22px", boxSizing: "border-box" }}><div style={{ height: "14px", width: "55%", borderRadius: "4px", background: BLUE }}></div><div style={{ height: "8px", width: "35%", borderRadius: "4px", background: "#c9cfe4", marginTop: "8px" }}></div><div style={{ height: "8px", borderRadius: "4px", background: "#dfe3f0", width: "90%", marginTop: "10px" }}></div><div style={{ height: "8px", borderRadius: "4px", background: "#dfe3f0", width: "75%", marginTop: "10px" }}></div><div style={{ height: "8px", borderRadius: "4px", background: "#dfe3f0", width: "85%", marginTop: "10px" }}></div><div style={{ height: "8px", borderRadius: "4px", background: "#dfe3f0", width: "60%", marginTop: "10px" }}></div><div style={{ height: "8px", borderRadius: "4px", background: "#dfe3f0", width: "80%", marginTop: "10px" }}></div><div style={{ height: "8px", borderRadius: "4px", background: "#dfe3f0", width: "70%", marginTop: "10px" }}></div><div style={{ height: "8px", borderRadius: "4px", background: "#dfe3f0", width: "88%", marginTop: "10px" }}></div><div style={{ height: "8px", borderRadius: "4px", background: "#dfe3f0", width: "55%", marginTop: "10px" }}></div></div></div>
 </div>
 <div className="sh" style={{ "--c": "#00d68f" } as CSSProperties}>Template<i></i></div>
 <div className="sg">
@@ -1010,9 +1090,22 @@ function NeonTimelineForm({ upload, ctx }: { upload: NeonUpload; ctx: NeonCtxTyp
 </div>
 </div>
 <div style={{ display: "flex", justifyContent: "flex-end", gap: "18px", marginTop: "34px" }}>
-<div className="fb" style={{ width: "140px", background: "#fff", border: "1.5px solid #4d7bff", boxShadow: "0 5px 0 #223772,0 0 12px #4d7bff" }}>Back</div>
-<div className="fb" style={{ width: "240px", background: "linear-gradient(180deg,#ffffffaa 0,#00d68f 38%,#009564 100%)", boxShadow: "0 5px 0 #006040,0 10px 10px rgba(0,0,0,.25),0 0 16px #00d68f" }}>Submit CV</div>
+<div className="fb" style={{ width: "140px", background: "#fff", border: "1.5px solid " + BLUE }}>Back</div>
+<button
+  type="button"
+  className="fb"
+  disabled={submit.submitting}
+  onClick={submit.onSubmit}
+  style={{ width: "240px", background: BLUE, color: "#ffffff", border: "1.5px solid " + BLUE, cursor: submit.submitting ? "progress" : "pointer", opacity: submit.submitting ? 0.7 : 1, fontFamily: "inherit" }}
+>
+  {submit.submitting ? "Submitting..." : "Submit CV"}
+</button>
 </div>
+{submit.message && (
+  <div role="status" style={{ marginTop: "16px", textAlign: "right", fontSize: "13px", fontWeight: 700, color: submit.status === "error" ? "#d6204f" : "#047857" }}>
+    {submit.message}
+  </div>
+)}
 </div>
 </div>
 
@@ -1037,6 +1130,10 @@ export default function ProfileGeneratorPage() {
   const [filled, setFilled] = useState<Record<string, boolean>>({});
   const [userEmail, setUserEmail] = useState("");
   const [userId, setUserId] = useState("");
+
+  const [submitting, setSubmitting] = useState(false);
+  const [submitStatus, setSubmitStatus] = useState<"idle" | "success" | "error">("idle");
+  const [submitMessage, setSubmitMessage] = useState("");
 
   const inputRef = useRef<HTMLInputElement>(null);
   const abortRef = useRef<AbortController | null>(null);
@@ -1140,6 +1237,41 @@ export default function ProfileGeneratorPage() {
     if (f && state !== "uploading") handleFile(f);
   };
 
+  /* ---------------- Submit: send every field (section + label + value) to n8n ---------------- */
+  const handleSubmit = async () => {
+    if (submitting) return;
+    setSubmitting(true);
+    setSubmitStatus("idle");
+    setSubmitMessage("");
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+
+    try {
+      const payload = buildSubmitPayload(values, userEmail, userId, file?.name ?? "");
+      const res = await fetch(SUBMIT_CV_WEBHOOK, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+        signal: controller.signal,
+      });
+      if (!res.ok) throw new Error(`Submit failed (${res.status})`);
+
+      setSubmitStatus("success");
+      setSubmitMessage("Your CV was submitted successfully.");
+    } catch (err) {
+      setSubmitStatus("error");
+      if (err instanceof DOMException && err.name === "AbortError") {
+        setSubmitMessage("The request took too long. Please try again.");
+      } else {
+        setSubmitMessage(err instanceof Error ? err.message : "Something went wrong. Please try again.");
+      }
+    } finally {
+      clearTimeout(timer);
+      setSubmitting(false);
+    }
+  };
+
   const startOver = () => {
     abortRef.current?.abort();
     setFile(null);
@@ -1169,6 +1301,7 @@ export default function ProfileGeneratorPage() {
           onDragLeave,
           onDrop,
         }}
+        submit={{ submitting, status: submitStatus, message: submitMessage, onSubmit: handleSubmit }}
         ctx={{ values, filled, setValue }}
       />
     </>
