@@ -476,12 +476,12 @@ export default function JobsPage() {
               {/* Row 2: column headers. Sticks right under row 1 (2.5rem tall). */}
               <tr className="text-slate-600">
                 {[
-                  "Title",
+                  "Jobtitle",
                   "Company",
                   "Location",
                   "Date",
                   "Original Match",
-                  "Action",
+                  "View Job",
                   "ATS CV",
                   "ATS Cover Letter",
                   "ATS Score",

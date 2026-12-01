@@ -4,17 +4,19 @@
   Profile Generator page  (profileGenerator/page.tsx)
 
   Flow:
-    1. The user uploads a CV (PDF only).
-    2. The PDF is sent to the n8n workflow  .../webhook/upload-cv-indeed
-    3. n8n answers with the extracted info; every value that matches a
-       field of the Personal Information form is filled in automatically.
-    4. The user can review and edit every field.
-    5. "Submit CV" sends every field (section + label + value) as JSON to
-       the n8n workflow  .../webhook/submitCV
+    1. The user uploads a CV (PDF only) -> n8n  .../webhook/upload-cv-indeed
+       n8n answers with the extracted info and the matching fields are filled in.
+    2. Every section (Profile, Education, Projects, Work Experience, Certifications)
+       has its own "Save section" button. Saved data is stored per user in the
+       Supabase table "cv_profile_sections", so it is back the next time the user logs in.
+    3. The last section (Skills) has "Submit Info": it saves everything and sends
+       every field (section + label + value) as JSON to n8n  .../webhook/submitCV
+
+  Cover Letter and CV Preview are commented out for now (see the block below SECTIONS).
 */
 
-import { createContext, useContext, useEffect, useRef, useState } from "react";
-import type { ChangeEvent, CSSProperties, DragEvent, ReactNode } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import type { ChangeEvent, DragEvent, ReactNode } from "react";
 import { createClient } from "@/lib/supabase/client";
 
 /* ------------------------------------------------------------------ */
@@ -22,17 +24,593 @@ import { createClient } from "@/lib/supabase/client";
 /* ------------------------------------------------------------------ */
 const UPLOAD_CV_WEBHOOK = "https://n8naurora.duckdns.org/webhook/upload-cv-indeed";
 const SUBMIT_CV_WEBHOOK = "https://n8naurora.duckdns.org/webhook/submitCV";
+const SAVE_TABLE = "cv_profile_sections"; // columns: user_id, section, data (jsonb), updated_at
 const MAX_FILE_MB = 5;
 const REQUEST_TIMEOUT_MS = 120_000;
 
-/* Look & feel */
-const BLUE = "#2b5cff"; // form outline colour (same blue as the active sidebar item)
-const SIDEBAR_COLOR = "#0a0e2d"; // arrows use the left sidebar colour
-const SIDEBAR_DARK = "#04061a"; // darker edge under the arrows (3D look)
-const TAB_START = 24; // px: how far from the left edge the first arrow starts
+/* ------------------------------------------------------------------ */
+/* Form definition                                                     */
+/* ------------------------------------------------------------------ */
+/* [id, label, placeholder, textarea rows (optional)] - ids are the same as before */
+type FieldDef = [id: string, label: string, placeholder: string, rows?: number];
+type GroupDef = { title: string; extra?: boolean; fields: FieldDef[] };
+type SectionDef = {
+  key: string;
+  name: string; // sent to n8n
+  tab: string; // short name in the top bar
+  subtitle: string;
+  moreLabel: string;
+  groups: GroupDef[];
+};
+
+const SECTIONS: SectionDef[] = [
+  {
+    key: "s0",
+    name: "Upload CV",
+    tab: "Upload CV",
+    subtitle: "Start with your existing CV and we will fill in the rest for you.",
+    moreLabel: "optional CV details",
+    groups: [
+      {
+        title: "Optional CV details",
+        extra: true,
+        fields: [
+          ["s0_0", "LinkedIn profile URL", "linkedin.com/in/janedoe"],
+          ["s0_1", "Online CV / portfolio link", "https://"],
+          ["s0_2", "Language", "English"],
+          ["s0_4", "CV title", "Jane Doe - Product Designer"],
+          ["s0_5", "Target role", "Senior Product Designer"],
+          ["s0_17", "Notes about this CV", "Anything we should know, e.g. a career gap or a name change", 3],
+        ],
+      },
+    ],
+  },
+  {
+    key: "s1",
+    name: "Profile Information",
+    tab: "Profile",
+    subtitle: "Your basic details and how employers can reach you.",
+    moreLabel: "more details",
+    groups: [
+      {
+        title: "Personal details",
+        fields: [
+          ["s1_0", "Full name", "Jane Doe"],
+          ["s1_1", "Headline", "Product Designer"],
+          ["s1_2", "Date of birth", "DD / MM / YYYY"],
+        ],
+      },
+      {
+        title: "Contact",
+        fields: [
+          ["s1_3", "Email", "jane@email.com"],
+          ["s1_4", "Phone", "+880 1700 000000"],
+          ["s1_5", "Location", "Dhaka, Bangladesh"],
+        ],
+      },
+      {
+        title: "Online presence",
+        fields: [
+          ["s1_6", "LinkedIn", "linkedin.com/in/janedoe"],
+          ["s1_7", "Portfolio website", "janedoe.com"],
+        ],
+      },
+      {
+        title: "About you",
+        fields: [["s1_9", "Professional summary", "A short summary of your experience, strengths and goals", 4]],
+      },
+      {
+        title: "Address",
+        extra: true,
+        fields: [
+          ["s1_10", "Street address", "House 12, Road 5"],
+          ["s1_11", "City", "Dhaka"],
+          ["s1_12", "Postal code", "1212"],
+          ["s1_13", "Country", "Bangladesh"],
+        ],
+      },
+      {
+        title: "Preferences",
+        extra: true,
+        fields: [
+          ["s1_14", "Preferred contact method", "Email"],
+          ["s1_15", "Availability", "Immediately"],
+          ["s1_16", "Expected salary", "$60,000 / year"],
+        ],
+      },
+      {
+        title: "Identity",
+        extra: true,
+        fields: [
+          ["s1_17", "Middle name", ""],
+          ["s1_18", "Preferred name", "Jane"],
+          ["s1_19", "Gender", ""],
+          ["s1_20", "Nationality", "Bangladeshi"],
+          ["s1_21", "Marital status", ""],
+          ["s1_22", "Passport / ID number", ""],
+        ],
+      },
+      {
+        title: "Work authorisation",
+        extra: true,
+        fields: [
+          ["s1_23", "Work permit status", "Citizen"],
+          ["s1_24", "Willing to relocate", "Yes"],
+          ["s1_25", "Willing to travel", "Up to 25%"],
+          ["s1_26", "Notice period", "30 days"],
+        ],
+      },
+      {
+        title: "Social links",
+        extra: true,
+        fields: [
+          ["s1_27", "Twitter / X", "x.com/janedoe"],
+          ["s1_28", "Behance", "behance.net/janedoe"],
+          ["s1_29", "Dribbble", "dribbble.com/janedoe"],
+          ["s1_30", "Medium", "medium.com/@janedoe"],
+        ],
+      },
+    ],
+  },
+  {
+    key: "s2",
+    name: "Education",
+    tab: "Education",
+    subtitle: "Your academic background.",
+    moreLabel: "more education details",
+    groups: [
+      {
+        title: "Degree",
+        fields: [
+          ["s2_0", "Institution", "University of Dhaka"],
+          ["s2_1", "Degree", "Bachelor of Science"],
+          ["s2_2", "Field of study", "Computer Science"],
+        ],
+      },
+      {
+        title: "Duration",
+        fields: [
+          ["s2_3", "Start date", "MM / YYYY"],
+          ["s2_4", "End date", "MM / YYYY"],
+          ["s2_5", "Grade / CGPA", "3.80 / 4.00"],
+        ],
+      },
+      {
+        title: "Details",
+        fields: [["s2_6", "Achievements & activities", "Honors, clubs, thesis, relevant coursework", 4]],
+      },
+      {
+        title: "Awards & honors",
+        extra: true,
+        fields: [
+          ["s2_7", "Award title", "Dean's List"],
+          ["s2_8", "Awarded by", "University of Dhaka"],
+          ["s2_9", "Year", "2022"],
+        ],
+      },
+      {
+        title: "Courses",
+        extra: true,
+        fields: [
+          ["s2_10", "Course name", "Machine Learning"],
+          ["s2_11", "Platform", "Coursera"],
+          ["s2_12", "Completion date", "MM / YYYY"],
+        ],
+      },
+      {
+        title: "Secondary education",
+        extra: true,
+        fields: [
+          ["s2_13", "School name", "Dhaka College"],
+          ["s2_14", "Board / curriculum", "HSC"],
+          ["s2_15", "Group / stream", "Science"],
+          ["s2_16", "Passing year", "2018"],
+          ["s2_17", "GPA", "5.00 / 5.00"],
+        ],
+      },
+      {
+        title: "Postgraduate",
+        extra: true,
+        fields: [
+          ["s2_18", "Institution", "BRAC University"],
+          ["s2_19", "Degree", "Master of Science"],
+          ["s2_20", "Thesis title", ""],
+          ["s2_21", "Supervisor", ""],
+        ],
+      },
+      {
+        title: "Extracurricular",
+        extra: true,
+        fields: [
+          ["s2_22", "Clubs & societies", "Design Society, Robotics Club"],
+          ["s2_23", "Volunteering", ""],
+          ["s2_24", "Other academic notes", "Scholarships, exchange programs, publications", 3],
+        ],
+      },
+    ],
+  },
+  {
+    key: "s3",
+    name: "Projects",
+    tab: "Projects",
+    subtitle: "Show what you have built.",
+    moreLabel: "more project details",
+    groups: [
+      {
+        title: "Project info",
+        fields: [
+          ["s3_0", "Project title", "CV Builder"],
+          ["s3_1", "Your role", "Lead Developer"],
+          ["s3_2", "Project link", "github.com/janedoe/project"],
+        ],
+      },
+      {
+        title: "Timeline",
+        fields: [
+          ["s3_3", "Start date", "MM / YYYY"],
+          ["s3_4", "End date", "MM / YYYY"],
+        ],
+      },
+      {
+        title: "Description",
+        fields: [
+          ["s3_5", "Technologies used", "React, Node.js, PostgreSQL"],
+          ["s3_6", "What did you build?", "Describe the problem, your work and the result", 4],
+        ],
+      },
+      {
+        title: "Team & impact",
+        extra: true,
+        fields: [
+          ["s3_7", "Team size", "5"],
+          ["s3_8", "Key result", "Reached 10,000 users"],
+          ["s3_9", "Client / company", "Acme Inc."],
+        ],
+      },
+      {
+        title: "Media",
+        extra: true,
+        fields: [
+          ["s3_10", "Live demo link", "https://demo.example.com"],
+          ["s3_11", "Screenshot URL", "https://"],
+        ],
+      },
+      {
+        title: "Project details",
+        extra: true,
+        fields: [
+          ["s3_12", "Project category", "Web application"],
+          ["s3_13", "Project status", "Completed"],
+          ["s3_14", "Client", "Acme Inc."],
+          ["s3_15", "Budget", "$20,000"],
+          ["s3_16", "Duration", "6 months"],
+        ],
+      },
+      {
+        title: "Contribution",
+        extra: true,
+        fields: [
+          ["s3_17", "Responsibilities", "Design, frontend, testing"],
+          ["s3_18", "Methodology", "Agile / Scrum"],
+          ["s3_19", "Version control", "Git / GitHub"],
+          ["s3_20", "Hosting platform", "AWS"],
+        ],
+      },
+      {
+        title: "Outcomes",
+        extra: true,
+        fields: [
+          ["s3_21", "Users reached", "10,000+"],
+          ["s3_22", "Revenue impact", "+18%"],
+          ["s3_23", "Awards or recognition", ""],
+          ["s3_24", "Lessons learned", "What went well and what you would do differently", 3],
+        ],
+      },
+    ],
+  },
+  {
+    key: "s4",
+    name: "Work Experience",
+    tab: "Experience",
+    subtitle: "Where you have worked.",
+    moreLabel: "more job details",
+    groups: [
+      {
+        title: "Position",
+        fields: [
+          ["s4_0", "Job title", "Senior Product Designer"],
+          ["s4_1", "Company", "Acme Inc."],
+          ["s4_2", "Location", "Dhaka, Bangladesh"],
+        ],
+      },
+      {
+        title: "Duration",
+        fields: [
+          ["s4_3", "Start date", "MM / YYYY"],
+          ["s4_4", "End date", "Present"],
+          ["s4_5", "Employment type", "Full-time"],
+        ],
+      },
+      {
+        title: "Responsibilities",
+        fields: [["s4_6", "Key achievements", "Led a team of 5, increased conversion by 32%", 4]],
+      },
+      {
+        title: "Tools & team",
+        extra: true,
+        fields: [
+          ["s4_7", "Tools used", "Figma, React, Jira"],
+          ["s4_8", "Team size", "8"],
+          ["s4_9", "Reported to", "Head of Design"],
+        ],
+      },
+      {
+        title: "Reference",
+        extra: true,
+        fields: [
+          ["s4_10", "Referee name", ""],
+          ["s4_11", "Referee email", ""],
+          ["s4_12", "Referee phone", ""],
+        ],
+      },
+      {
+        title: "Company details",
+        extra: true,
+        fields: [
+          ["s4_13", "Company website", "acme.com"],
+          ["s4_14", "Industry", "Software / SaaS"],
+          ["s4_15", "Company size", "201 - 500 employees"],
+          ["s4_16", "Department", "Design & Product"],
+        ],
+      },
+      {
+        title: "Compensation",
+        extra: true,
+        fields: [
+          ["s4_17", "Starting salary", "$45,000"],
+          ["s4_18", "Final salary", "$60,000"],
+          ["s4_19", "Bonuses", "10% annual"],
+          ["s4_20", "Reason for leaving", "Career growth"],
+        ],
+      },
+      {
+        title: "Role scope",
+        extra: true,
+        fields: [
+          ["s4_21", "Employment status", "Full-time, on-site"],
+          ["s4_22", "Direct reports", "5"],
+          ["s4_23", "Budget owned", "$150,000"],
+          ["s4_24", "Key tools", "Figma, Jira, Notion"],
+          ["s4_25", "Major accomplishments", "Shipped 3 products, reduced churn by 14%", 3],
+        ],
+      },
+    ],
+  },
+  {
+    key: "s5",
+    name: "Certifications",
+    tab: "Certifications",
+    subtitle: "Licences and credentials.",
+    moreLabel: "more certificate details",
+    groups: [
+      {
+        title: "Certificate",
+        fields: [
+          ["s5_0", "Certification name", "AWS Certified Developer"],
+          ["s5_1", "Issuing organisation", "Amazon Web Services"],
+          ["s5_2", "Credential ID", "ABC-123-XYZ"],
+        ],
+      },
+      {
+        title: "Validity",
+        fields: [
+          ["s5_3", "Issue date", "MM / YYYY"],
+          ["s5_4", "Expiry date", "MM / YYYY"],
+        ],
+      },
+      {
+        title: "Verification",
+        fields: [["s5_5", "Credential URL", "https://verify.example.com/abc"]],
+      },
+      {
+        title: "Skills covered",
+        extra: true,
+        fields: [
+          ["s5_6", "Topics covered", "Cloud, Serverless, Security"],
+          ["s5_7", "Score / grade", "92%"],
+        ],
+      },
+      {
+        title: "Notes",
+        extra: true,
+        fields: [["s5_8", "Additional notes", "Anything employers should know about this credential", 3]],
+      },
+      {
+        title: "Issuer details",
+        extra: true,
+        fields: [
+          ["s5_9", "Issuer website", "aws.amazon.com"],
+          ["s5_10", "Issuer country", "United States"],
+          ["s5_11", "Certificate level", "Associate"],
+          ["s5_12", "Exam code", "DVA-C02"],
+        ],
+      },
+      {
+        title: "Training",
+        extra: true,
+        fields: [
+          ["s5_13", "Training provider", ""],
+          ["s5_14", "Study hours", "80"],
+          ["s5_15", "Exam date", "MM / YYYY"],
+          ["s5_16", "Retake count", "0"],
+        ],
+      },
+      {
+        title: "Renewal",
+        extra: true,
+        fields: [
+          ["s5_17", "Renewal required", "Every 3 years"],
+          ["s5_18", "Renewal date", "MM / YYYY"],
+          ["s5_19", "Continuing education credits", ""],
+          ["s5_20", "Certificate status", "Active"],
+        ],
+      },
+    ],
+  },
+  {
+    key: "s6",
+    name: "Skills",
+    tab: "Skills",
+    subtitle: "What you are good at. Submit when everything looks right.",
+    moreLabel: "more skills",
+    groups: [
+      {
+        title: "Technical skills",
+        fields: [
+          ["s6_0", "Skill", "JavaScript"],
+          ["s6_1", "Proficiency", "Expert"],
+          ["s6_2", "Years of experience", "6"],
+        ],
+      },
+      {
+        title: "Soft skills",
+        fields: [
+          ["s6_3", "Skill", "Leadership"],
+          ["s6_4", "Proficiency", "Advanced"],
+        ],
+      },
+      {
+        title: "Languages",
+        fields: [
+          ["s6_5", "Language", "English"],
+          ["s6_6", "Level", "Fluent"],
+        ],
+      },
+      {
+        title: "Strengths summary",
+        fields: [["s6_10", "Describe your top strengths", "What makes you stand out in your field", 4]],
+      },
+    ],
+  },
+
+  /*
+    COMMENTED OUT for now: Cover Letter and CV Preview.
+    To bring them back, move these two objects into the SECTIONS array above
+    and add icons for "s7" and "s8" to ICONS.
+
+  {
+    key: "s7",
+    name: "Cover Letter",
+    tab: "Cover letter",
+    subtitle: "Introduce yourself to employers.",
+    moreLabel: "more cover letter options",
+    groups: [
+      { title: "Recipient", fields: [
+        ["s7_0", "Hiring manager name", "Mr. John Smith"],
+        ["s7_1", "Company name", "Acme Inc."],
+        ["s7_2", "Job title applying for", "Product Designer"],
+      ] },
+      { title: "Letter", fields: [
+        ["s7_3", "Subject line", "Application for Product Designer"],
+        ["s7_4", "Letter body", "Dear Mr. Smith, I am excited to apply for", 8],
+      ] },
+      { title: "Tone", fields: [
+        ["s7_5", "Writing tone", "Professional"],
+        ["s7_6", "Length", "Medium"],
+      ] },
+      { title: "Opening", fields: [
+        ["s7_7", "Greeting", "Dear Mr. Smith,"],
+        ["s7_8", "Opening hook", "I was thrilled to see your opening for", 3],
+      ] },
+      { title: "Closing", fields: [
+        ["s7_9", "Closing line", "Thank you for your time and consideration."],
+        ["s7_10", "Signature name", "Jane Doe"],
+        ["s7_11", "Contact line", "jane@email.com"],
+      ] },
+      { title: "Sender details", extra: true, fields: [
+        ["s7_12", "Your full name", "Jane Doe"],
+        ["s7_13", "Your address", "House 12, Road 5, Dhaka"],
+        ["s7_14", "Your email", "jane@email.com"],
+        ["s7_15", "Your phone", "+880 1700 000000"],
+        ["s7_16", "Date", ""],
+      ] },
+      { title: "Recipient details", extra: true, fields: [
+        ["s7_17", "Company address", ""],
+        ["s7_18", "Hiring manager title", "Head of Design"],
+        ["s7_19", "Job reference number", "REF-2026-118"],
+        ["s7_20", "Where you found the role", "LinkedIn"],
+      ] },
+      { title: "Highlights", extra: true, fields: [
+        ["s7_21", "Key achievement 1", "", 3],
+        ["s7_22", "Key achievement 2", "", 3],
+        ["s7_23", "Why this company", ""],
+      ] },
+    ],
+  },
+  {
+    key: "s8",
+    name: "CV Preview",
+    tab: "Preview",
+    subtitle: "Review and download.",
+    moreLabel: "more preview options",
+    groups: [
+      { title: "Template", fields: [
+        ["s8_0", "Template style", "Modern"],
+        ["s8_1", "Accent colour", "Blue"],
+      ] },
+      { title: "Download", fields: [
+        ["s8_2", "File format", "PDF"],
+        ["s8_3", "File name", "Jane_Doe_CV"],
+      ] },
+      { title: "Sections to include", fields: [
+        ["s8_4", "Education", "Show"],
+        ["s8_5", "Projects", "Show"],
+        ["s8_6", "Certifications", "Show"],
+        ["s8_7", "Cover letter", "Attach"],
+      ] },
+      { title: "Sharing", extra: true, fields: [
+        ["s8_8", "Public link", ""],
+        ["s8_9", "Password protection", "Off"],
+      ] },
+      { title: "Layout", extra: true, fields: [
+        ["s8_10", "Page size", "A4"],
+        ["s8_11", "Margins", "Normal"],
+        ["s8_12", "Font family", "Inter"],
+        ["s8_13", "Font size", "11 pt"],
+        ["s8_14", "Line spacing", "1.15"],
+      ] },
+      { title: "Style", extra: true, fields: [
+        ["s8_15", "Primary colour", ""],
+        ["s8_16", "Heading style", "Bold, uppercase"],
+        ["s8_17", "Photo", "Include"],
+        ["s8_18", "Icons", "Show"],
+      ] },
+      { title: "Content checks", extra: true, fields: [
+        ["s8_19", "Spelling check", ""],
+        ["s8_20", "Missing sections", ""],
+        ["s8_21", "ATS compatibility", ""],
+        ["s8_22", "Page count", ""],
+        ["s8_23", "Last saved", ""],
+      ] },
+    ],
+  },
+  */
+];
+
+/* handy lookups built from SECTIONS */
+const NEON_FIELDS = SECTIONS.flatMap((s) => s.groups.flatMap((g) => g.fields.map(([id, l]) => ({ id, s: s.key, l }))));
+const SECTION_IDS: Record<string, string[]> = Object.fromEntries(
+  SECTIONS.map((s) => [s.key, s.groups.flatMap((g) => g.fields.map((f) => f[0]))]),
+);
+const FIELD_INFO: Record<string, { section: string; extra: boolean }> = {};
+SECTIONS.forEach((s) => s.groups.forEach((g) => g.fields.forEach((f) => (FIELD_INFO[f[0]] = { section: s.key, extra: !!g.extra }))));
+const SAVEABLE = SECTIONS.filter((s) => s.key !== "s0"); // sections that count as "saved"
+const snapOf = (key: string, vals: Record<string, string>) =>
+  JSON.stringify(SECTION_IDS[key].map((id) => (vals[id] ?? "").trim()));
+const EMPTY_SNAP: Record<string, string> = Object.fromEntries(SECTIONS.map((s) => [s.key, snapOf(s.key, {})]));
 
 /* ------------------------------------------------------------------ */
-/* Form model                                                          */
+/* Turn the n8n answer into form values                                */
 /* ------------------------------------------------------------------ */
 type FormState = {
   fullName: string;
@@ -50,24 +628,6 @@ type FormState = {
   experience: string;
   certifications: string;
   languages: string;
-};
-
-const EMPTY_FORM: FormState = {
-  fullName: "",
-  email: "",
-  phone: "",
-  location: "",
-  linkedin: "",
-  portfolio: "",
-  jobTitle: "",
-  experienceLevel: "",
-  cvLanguage: "",
-  summary: "",
-  skills: "",
-  education: "",
-  experience: "",
-  certifications: "",
-  languages: "",
 };
 
 /* Words n8n may use for each field (compared in lower case, letters/digits only). */
@@ -89,9 +649,6 @@ const ALIASES: Record<keyof FormState, string[]> = {
   languages: ["languages", "spokenlanguages", "languageproficiency"],
 };
 
-/* ------------------------------------------------------------------ */
-/* Helpers: turn whatever n8n returns into form values                 */
-/* ------------------------------------------------------------------ */
 const norm = (k: string) => k.toLowerCase().replace(/[^a-z0-9]/g, "");
 
 /** Any value -> readable text (arrays become one item per line). */
@@ -166,7 +723,7 @@ function unwrap(input: unknown): Record<string, unknown> | null {
   return null;
 }
 
-/** Match the response keys with the form fields. Only matched values are returned. */
+/** Match the response keys with the 15 known values. */
 function mapToForm(raw: unknown): Partial<FormState> {
   const obj = unwrap(raw);
   if (!obj) return {};
@@ -198,185 +755,7 @@ function mapToForm(raw: unknown): Partial<FormState> {
   return out;
 }
 
-/** The first bytes of a real PDF are "%PDF". */
-async function looksLikePdf(file: File): Promise<boolean> {
-  try {
-    const head = new Uint8Array(await file.slice(0, 5).arrayBuffer());
-    return String.fromCharCode(...head).startsWith("%PDF");
-  } catch {
-    return false;
-  }
-}
-
-const formatSize = (bytes: number) =>
-  bytes < 1024 * 1024 ? `${Math.max(1, Math.round(bytes / 1024))} KB` : `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
-
-/* ------------------------------------------------------------------ */
-/* Small UI pieces                                                     */
-/* ------------------------------------------------------------------ */
-const inputCls =
-  "w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-800 placeholder:text-slate-400 focus:border-indigo-500 focus:outline-none focus:ring-2 focus:ring-indigo-100";
-
-function Card({ children, className = "" }: { children: ReactNode; className?: string }) {
-  return <div className={`rounded-xl border border-slate-200 bg-white ${className}`}>{children}</div>;
-}
-
-function Input({
-  label,
-  value,
-  onChange,
-  filled,
-  type = "text",
-  placeholder,
-}: {
-  label: string;
-  value: string;
-  onChange: (v: string) => void;
-  filled: boolean;
-  type?: string;
-  placeholder?: string;
-}) {
-  return (
-    <label className="block min-w-0">
-      <span className="mb-1 flex items-center gap-1.5 text-xs font-medium text-slate-600">
-        {label}
-        {filled && (
-          <span className="rounded bg-emerald-50 px-1.5 py-px text-[10px] font-semibold text-emerald-700">Auto-filled</span>
-        )}
-      </span>
-      <input
-        type={type}
-        value={value}
-        placeholder={placeholder}
-        autoComplete="off"
-        onChange={(e) => onChange(e.target.value)}
-        className={inputCls}
-      />
-    </label>
-  );
-}
-
-function TextArea({
-  label,
-  value,
-  onChange,
-  filled,
-  rows = 4,
-  placeholder,
-}: {
-  label: string;
-  value: string;
-  onChange: (v: string) => void;
-  filled: boolean;
-  rows?: number;
-  placeholder?: string;
-}) {
-  return (
-    <label className="block min-w-0">
-      <span className="mb-1 flex items-center gap-1.5 text-xs font-medium text-slate-600">
-        {label}
-        {filled && (
-          <span className="rounded bg-emerald-50 px-1.5 py-px text-[10px] font-semibold text-emerald-700">Auto-filled</span>
-        )}
-      </span>
-      <textarea
-        rows={rows}
-        value={value}
-        placeholder={placeholder}
-        onChange={(e) => onChange(e.target.value)}
-        className={`${inputCls} resize-y leading-relaxed`}
-      />
-    </label>
-  );
-}
-
-const Spinner = () => (
-  <svg className="h-5 w-5 animate-spin text-indigo-600" viewBox="0 0 24 24" fill="none" aria-hidden>
-    <circle cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="3" className="opacity-25" />
-    <path d="M22 12a10 10 0 0 0-10-10" stroke="currentColor" strokeWidth="3" strokeLinecap="round" />
-  </svg>
-);
-
-/* ---- form fields (real inputs, filled from the CV) ---- */
-const NEON_FIELDS: { id: string; s: string; l: string }[] = [{"id": "s0_0", "s": "s0", "l": "LinkedIn profile URL"}, {"id": "s0_1", "s": "s0", "l": "Online CV / portfolio link"}, {"id": "s0_2", "s": "s0", "l": "Language"}, {"id": "s0_3", "s": "s0", "l": "Auto-fill sections"}, {"id": "s0_4", "s": "s0", "l": "CV title"}, {"id": "s0_5", "s": "s0", "l": "Target role"}, {"id": "s0_17", "s": "s0", "l": "Notes about this CV"}, {"id": "s1_0", "s": "s1", "l": "Full name"}, {"id": "s1_1", "s": "s1", "l": "Headline"}, {"id": "s1_2", "s": "s1", "l": "Date of birth"}, {"id": "s1_3", "s": "s1", "l": "Email"}, {"id": "s1_4", "s": "s1", "l": "Phone"}, {"id": "s1_5", "s": "s1", "l": "Location"}, {"id": "s1_6", "s": "s1", "l": "LinkedIn"}, {"id": "s1_7", "s": "s1", "l": "Portfolio website"}, {"id": "s1_9", "s": "s1", "l": "Professional summary"}, {"id": "s1_10", "s": "s1", "l": "Street address"}, {"id": "s1_11", "s": "s1", "l": "City"}, {"id": "s1_12", "s": "s1", "l": "Postal code"}, {"id": "s1_13", "s": "s1", "l": "Country"}, {"id": "s1_14", "s": "s1", "l": "Preferred contact method"}, {"id": "s1_15", "s": "s1", "l": "Availability"}, {"id": "s1_16", "s": "s1", "l": "Expected salary"}, {"id": "s1_17", "s": "s1", "l": "Middle name"}, {"id": "s1_18", "s": "s1", "l": "Preferred name"}, {"id": "s1_19", "s": "s1", "l": "Gender"}, {"id": "s1_20", "s": "s1", "l": "Nationality"}, {"id": "s1_21", "s": "s1", "l": "Marital status"}, {"id": "s1_22", "s": "s1", "l": "Passport / ID number"}, {"id": "s1_23", "s": "s1", "l": "Work permit status"}, {"id": "s1_24", "s": "s1", "l": "Willing to relocate"}, {"id": "s1_25", "s": "s1", "l": "Willing to travel"}, {"id": "s1_26", "s": "s1", "l": "Notice period"}, {"id": "s1_27", "s": "s1", "l": "Twitter / X"}, {"id": "s1_28", "s": "s1", "l": "Behance"}, {"id": "s1_29", "s": "s1", "l": "Dribbble"}, {"id": "s1_30", "s": "s1", "l": "Medium"}, {"id": "s2_0", "s": "s2", "l": "Institution"}, {"id": "s2_1", "s": "s2", "l": "Degree"}, {"id": "s2_2", "s": "s2", "l": "Field of study"}, {"id": "s2_3", "s": "s2", "l": "Start date"}, {"id": "s2_4", "s": "s2", "l": "End date"}, {"id": "s2_5", "s": "s2", "l": "Grade / CGPA"}, {"id": "s2_6", "s": "s2", "l": "Achievements & activities"}, {"id": "s2_7", "s": "s2", "l": "Award title"}, {"id": "s2_8", "s": "s2", "l": "Awarded by"}, {"id": "s2_9", "s": "s2", "l": "Year"}, {"id": "s2_10", "s": "s2", "l": "Course name"}, {"id": "s2_11", "s": "s2", "l": "Platform"}, {"id": "s2_12", "s": "s2", "l": "Completion date"}, {"id": "s2_13", "s": "s2", "l": "School name"}, {"id": "s2_14", "s": "s2", "l": "Board / curriculum"}, {"id": "s2_15", "s": "s2", "l": "Group / stream"}, {"id": "s2_16", "s": "s2", "l": "Passing year"}, {"id": "s2_17", "s": "s2", "l": "GPA"}, {"id": "s2_18", "s": "s2", "l": "Institution"}, {"id": "s2_19", "s": "s2", "l": "Degree"}, {"id": "s2_20", "s": "s2", "l": "Thesis title"}, {"id": "s2_21", "s": "s2", "l": "Supervisor"}, {"id": "s2_22", "s": "s2", "l": "Clubs & societies"}, {"id": "s2_23", "s": "s2", "l": "Volunteering"}, {"id": "s2_24", "s": "s2", "l": "Other academic notes"}, {"id": "s3_0", "s": "s3", "l": "Project title"}, {"id": "s3_1", "s": "s3", "l": "Your role"}, {"id": "s3_2", "s": "s3", "l": "Project link"}, {"id": "s3_3", "s": "s3", "l": "Start date"}, {"id": "s3_4", "s": "s3", "l": "End date"}, {"id": "s3_5", "s": "s3", "l": "Technologies used"}, {"id": "s3_6", "s": "s3", "l": "What did you build?"}, {"id": "s3_7", "s": "s3", "l": "Team size"}, {"id": "s3_8", "s": "s3", "l": "Key result"}, {"id": "s3_9", "s": "s3", "l": "Client / company"}, {"id": "s3_10", "s": "s3", "l": "Live demo link"}, {"id": "s3_11", "s": "s3", "l": "Screenshot URL"}, {"id": "s3_12", "s": "s3", "l": "Project category"}, {"id": "s3_13", "s": "s3", "l": "Project status"}, {"id": "s3_14", "s": "s3", "l": "Client"}, {"id": "s3_15", "s": "s3", "l": "Budget"}, {"id": "s3_16", "s": "s3", "l": "Duration"}, {"id": "s3_17", "s": "s3", "l": "Responsibilities"}, {"id": "s3_18", "s": "s3", "l": "Methodology"}, {"id": "s3_19", "s": "s3", "l": "Version control"}, {"id": "s3_20", "s": "s3", "l": "Hosting platform"}, {"id": "s3_21", "s": "s3", "l": "Users reached"}, {"id": "s3_22", "s": "s3", "l": "Revenue impact"}, {"id": "s3_23", "s": "s3", "l": "Awards or recognition"}, {"id": "s3_24", "s": "s3", "l": "Lessons learned"}, {"id": "s4_0", "s": "s4", "l": "Job title"}, {"id": "s4_1", "s": "s4", "l": "Company"}, {"id": "s4_2", "s": "s4", "l": "Location"}, {"id": "s4_3", "s": "s4", "l": "Start date"}, {"id": "s4_4", "s": "s4", "l": "End date"}, {"id": "s4_5", "s": "s4", "l": "Employment type"}, {"id": "s4_6", "s": "s4", "l": "Key achievements"}, {"id": "s4_7", "s": "s4", "l": "Tools used"}, {"id": "s4_8", "s": "s4", "l": "Team size"}, {"id": "s4_9", "s": "s4", "l": "Reported to"}, {"id": "s4_10", "s": "s4", "l": "Referee name"}, {"id": "s4_11", "s": "s4", "l": "Referee email"}, {"id": "s4_12", "s": "s4", "l": "Referee phone"}, {"id": "s4_13", "s": "s4", "l": "Company website"}, {"id": "s4_14", "s": "s4", "l": "Industry"}, {"id": "s4_15", "s": "s4", "l": "Company size"}, {"id": "s4_16", "s": "s4", "l": "Department"}, {"id": "s4_17", "s": "s4", "l": "Starting salary"}, {"id": "s4_18", "s": "s4", "l": "Final salary"}, {"id": "s4_19", "s": "s4", "l": "Bonuses"}, {"id": "s4_20", "s": "s4", "l": "Reason for leaving"}, {"id": "s4_21", "s": "s4", "l": "Employment status"}, {"id": "s4_22", "s": "s4", "l": "Direct reports"}, {"id": "s4_23", "s": "s4", "l": "Budget owned"}, {"id": "s4_24", "s": "s4", "l": "Key tools"}, {"id": "s4_25", "s": "s4", "l": "Major accomplishments"}, {"id": "s5_0", "s": "s5", "l": "Certification name"}, {"id": "s5_1", "s": "s5", "l": "Issuing organisation"}, {"id": "s5_2", "s": "s5", "l": "Credential ID"}, {"id": "s5_3", "s": "s5", "l": "Issue date"}, {"id": "s5_4", "s": "s5", "l": "Expiry date"}, {"id": "s5_5", "s": "s5", "l": "Credential URL"}, {"id": "s5_6", "s": "s5", "l": "Topics covered"}, {"id": "s5_7", "s": "s5", "l": "Score / grade"}, {"id": "s5_8", "s": "s5", "l": "Additional notes"}, {"id": "s5_9", "s": "s5", "l": "Issuer website"}, {"id": "s5_10", "s": "s5", "l": "Issuer country"}, {"id": "s5_11", "s": "s5", "l": "Certificate level"}, {"id": "s5_12", "s": "s5", "l": "Exam code"}, {"id": "s5_13", "s": "s5", "l": "Training provider"}, {"id": "s5_14", "s": "s5", "l": "Study hours"}, {"id": "s5_15", "s": "s5", "l": "Exam date"}, {"id": "s5_16", "s": "s5", "l": "Retake count"}, {"id": "s5_17", "s": "s5", "l": "Renewal required"}, {"id": "s5_18", "s": "s5", "l": "Renewal date"}, {"id": "s5_19", "s": "s5", "l": "Continuing education credits"}, {"id": "s5_20", "s": "s5", "l": "Certificate status"}, {"id": "s6_0", "s": "s6", "l": "Skill"}, {"id": "s6_1", "s": "s6", "l": "Proficiency"}, {"id": "s6_2", "s": "s6", "l": "Years of experience"}, {"id": "s6_3", "s": "s6", "l": "Skill"}, {"id": "s6_4", "s": "s6", "l": "Proficiency"}, {"id": "s6_5", "s": "s6", "l": "Language"}, {"id": "s6_6", "s": "s6", "l": "Level"}, {"id": "s6_10", "s": "s6", "l": "Describe your top strengths"}, {"id": "s7_0", "s": "s7", "l": "Hiring manager name"}, {"id": "s7_1", "s": "s7", "l": "Company name"}, {"id": "s7_2", "s": "s7", "l": "Job title applying for"}, {"id": "s7_3", "s": "s7", "l": "Subject line"}, {"id": "s7_4", "s": "s7", "l": "Letter body"}, {"id": "s7_5", "s": "s7", "l": "Writing tone"}, {"id": "s7_6", "s": "s7", "l": "Length"}, {"id": "s7_7", "s": "s7", "l": "Greeting"}, {"id": "s7_8", "s": "s7", "l": "Opening hook"}, {"id": "s7_9", "s": "s7", "l": "Closing line"}, {"id": "s7_10", "s": "s7", "l": "Signature name"}, {"id": "s7_11", "s": "s7", "l": "Contact line"}, {"id": "s7_12", "s": "s7", "l": "Your full name"}, {"id": "s7_13", "s": "s7", "l": "Your address"}, {"id": "s7_14", "s": "s7", "l": "Your email"}, {"id": "s7_15", "s": "s7", "l": "Your phone"}, {"id": "s7_16", "s": "s7", "l": "Date"}, {"id": "s7_17", "s": "s7", "l": "Company address"}, {"id": "s7_18", "s": "s7", "l": "Hiring manager title"}, {"id": "s7_19", "s": "s7", "l": "Job reference number"}, {"id": "s7_20", "s": "s7", "l": "Where you found the role"}, {"id": "s7_21", "s": "s7", "l": "Key achievement 1"}, {"id": "s7_22", "s": "s7", "l": "Key achievement 2"}, {"id": "s7_23", "s": "s7", "l": "Why this company"}, {"id": "s8_0", "s": "s8", "l": "Template style"}, {"id": "s8_1", "s": "s8", "l": "Accent colour"}, {"id": "s8_2", "s": "s8", "l": "File format"}, {"id": "s8_3", "s": "s8", "l": "File name"}, {"id": "s8_4", "s": "s8", "l": "Education"}, {"id": "s8_5", "s": "s8", "l": "Projects"}, {"id": "s8_6", "s": "s8", "l": "Certifications"}, {"id": "s8_7", "s": "s8", "l": "Cover letter"}, {"id": "s8_8", "s": "s8", "l": "Public link"}, {"id": "s8_9", "s": "s8", "l": "Password protection"}, {"id": "s8_10", "s": "s8", "l": "Page size"}, {"id": "s8_11", "s": "s8", "l": "Margins"}, {"id": "s8_12", "s": "s8", "l": "Font family"}, {"id": "s8_13", "s": "s8", "l": "Font size"}, {"id": "s8_14", "s": "s8", "l": "Line spacing"}, {"id": "s8_15", "s": "s8", "l": "Primary colour"}, {"id": "s8_16", "s": "s8", "l": "Heading style"}, {"id": "s8_17", "s": "s8", "l": "Photo"}, {"id": "s8_18", "s": "s8", "l": "Icons"}, {"id": "s8_19", "s": "s8", "l": "Spelling check"}, {"id": "s8_20", "s": "s8", "l": "Missing sections"}, {"id": "s8_21", "s": "s8", "l": "ATS compatibility"}, {"id": "s8_22", "s": "s8", "l": "Page count"}, {"id": "s8_23", "s": "s8", "l": "Last saved"}];
-
-type NeonCtxType = {
-  values: Record<string, string>;
-  filled: Record<string, boolean>;
-  setValue: (id: string, v: string) => void;
-};
-const NeonCtx = createContext<NeonCtxType>({ values: {}, filled: {}, setValue: () => {} });
-
-function Fld({ id, label, ph, h }: { id: string; label: string; c?: string; ph: string; h?: number }) {
-  const { values, filled, setValue } = useContext(NeonCtx);
-  const common = {
-    id: "f_" + id,
-    className: "fi",
-    value: values[id] ?? "",
-    placeholder: ph,
-    autoComplete: "off",
-  };
-  return (
-    <div>
-      <label className="fl" htmlFor={"f_" + id}>
-        {label}
-        {filled[id] && values[id] ? <span className="af">Auto-filled</span> : null}
-      </label>
-      {h ? (
-        <textarea
-          {...common}
-          onChange={(e) => setValue(id, e.target.value)}
-          style={{ height: h + "px", paddingTop: "14px", resize: "none" } as CSSProperties}
-        />
-      ) : (
-        <input {...common} onChange={(e) => setValue(id, e.target.value)} />
-      )}
-    </div>
-  );
-}
-
-/* section names, in the same order as the ids s0 ... s8 */
-const SECTION_NAMES = [
-  "Upload CV",
-  "Profile Information",
-  "Education",
-  "Projects",
-  "Work Experience",
-  "Certifications",
-  "Skills",
-  "Cover Letter",
-  "CV Preview",
-];
-
-/** Every field of the form, with its section + label, ready to send to n8n. */
-function buildSubmitPayload(values: Record<string, string>, email: string, userId: string, cvFileName: string) {
-  const fields: { id: string; section: string; label: string; value: string }[] = [];
-  const data: Record<string, Record<string, string>> = {};
-  const seen: Record<string, number> = {};
-
-  NEON_FIELDS.forEach((f) => {
-    const section = SECTION_NAMES[Number(f.s.slice(1))] ?? f.s;
-    const value = (values[f.id] ?? "").trim();
-    fields.push({ id: f.id, section, label: f.l, value });
-
-    // some labels repeat inside one section (e.g. two "Skill" fields): number the repeats
-    const k = section + "|" + f.l;
-    seen[k] = (seen[k] ?? 0) + 1;
-    const key = seen[k] === 1 ? f.l : `${f.l} (${seen[k]})`;
-    (data[section] ??= {})[key] = value;
-  });
-
-  return {
-    submittedAt: new Date().toISOString(),
-    email,
-    "user id": userId,
-    cvFileName,
-    fields, // flat list: [{ id, section, label, value }]
-    data, // grouped: { "Profile Information": { "Full name": "..." } }
-  };
-}
-
-/* where each of the old 15 form values goes in the neon form */
+/* where each of the 15 known values goes in the form */
 const NEON_EXPLICIT: Record<keyof FormState, [string, string][]> = {
   fullName: [["s1", "Full name"]],
   email: [["s1", "Email"]],
@@ -395,7 +774,7 @@ const NEON_EXPLICIT: Record<keyof FormState, [string, string][]> = {
   languages: [["s6", "Language"]],
 };
 
-/* other words n8n may use for a neon field label (letters/digits only) */
+/* other words n8n may use for a form label (letters/digits only) */
 const NEON_LABEL_ALIASES: Record<string, string[]> = {
   institution: ["school", "university", "college", "institute"],
   degree: ["qualification", "degreename"],
@@ -431,10 +810,9 @@ const NEON_SECTION_HINT: Record<string, string> = {
   experience: "s4", experiences: "s4", workexperience: "s4", employment: "s4", workhistory: "s4",
   certifications: "s5", certification: "s5", certificates: "s5", certificate: "s5",
   skills: "s6", skill: "s6", languages: "s6",
-  coverletter: "s7",
 };
 
-/** n8n response -> { fieldId: value } for the neon form. */
+/** n8n response -> { fieldId: value } for the form. */
 function mapToNeon(raw: unknown, userEmail: string): Record<string, string> {
   const out: Record<string, string> = {};
   const byLabel = (s: string, l: string) => NEON_FIELDS.find((f) => f.s === s && f.l === l && !(f.id in out));
@@ -450,7 +828,7 @@ function mapToNeon(raw: unknown, userEmail: string): Record<string, string> {
     });
   });
 
-  // 2) every other key whose name matches a neon label
+  // 2) every other key whose name matches a form label
   const obj = unwrap(raw);
   if (obj) {
     const items: { key: string; value: string; hint: string }[] = [];
@@ -489,571 +867,235 @@ function mapToNeon(raw: unknown, userEmail: string): Record<string, string> {
   return out;
 }
 
-/* ---------------- Neon timeline form ---------------- */
-const NEON_CSS = `
-body{margin:0;font-family:system-ui,-apple-system,"Segoe UI",sans-serif}
-.fl{display:block;font-size:12px;font-weight:700;color:#0b1024;margin:0 0 7px 4px}
-.fi{height:46px;border-radius:12px;border:1.5px solid ${BLUE};background:#fff;box-shadow:none;display:flex;align-items:center;padding:0 16px;font-size:13px;color:#6b7390;box-sizing:border-box}
-.sh{display:flex;align-items:center;gap:16px;margin:0 0 16px;font-size:15px;font-weight:800;color:#0b1024;letter-spacing:.2px}
-.sh i{flex:1;height:1.5px;border-radius:2px;background:linear-gradient(90deg,${BLUE},#ffffff00)}
-.sg{display:grid;grid-template-columns:1fr;gap:16px 0;margin-bottom:30px}
-.fb{height:48px;border-radius:14px;display:flex;align-items:center;justify-content:center;font-size:14px;font-weight:800;color:#0b1024;box-sizing:border-box}
+/** Every field of the form, with its section + label, ready to send to n8n. */
+function buildSubmitPayload(values: Record<string, string>, email: string, userId: string, cvFileName: string) {
+  const fields: { id: string; section: string; label: string; value: string }[] = [];
+  const data: Record<string, Record<string, string>> = {};
+  const seen: Record<string, number> = {};
 
-input.fi,textarea.fi{width:100%;outline:none;font-family:inherit;color:#0b1024}
-input.fi::placeholder,textarea.fi::placeholder{color:#6b7390}
-input.fi:focus,textarea.fi:focus{box-shadow:0 0 0 3px rgba(43,92,255,.15)}
-.af{margin-left:8px;padding:1px 6px;border-radius:6px;background:#dcfce7;color:#047857;font-size:10px;font-weight:700}
-.tb{transition:transform .12s}
-#tabbar::-webkit-scrollbar{display:none}
-.tb.on,.tb:active{transform:translateY(6px)!important;filter:drop-shadow(0 1px 0 #1a3fb8) drop-shadow(0 3px 3px rgba(0,0,0,.35)) drop-shadow(0 0 10px ${BLUE})!important}
-.tb.on>div,.tb:active>div{background:linear-gradient(180deg,#7d9bff 0,${BLUE} 38%,#1a3fb8 100%)!important;box-shadow:inset 0 8px 12px rgba(0,0,0,.3),inset 0 -3px 6px rgba(255,255,255,.2)!important}
-html{scroll-behavior:smooth}
-body{background:#fff}`;
+  SECTIONS.forEach((s) => {
+    s.groups.forEach((g) =>
+      g.fields.forEach(([id, label]) => {
+        const value = (values[id] ?? "").trim();
+        fields.push({ id, section: s.name, label, value });
 
-/* the 9 arrows in the top bar (all use the sidebar colour) */
-const TAB_ICON_PROPS = {
-  width: 20,
-  height: 20,
+        // some labels repeat inside one section (e.g. two "Skill" fields): number the repeats
+        const k = s.name + "|" + label;
+        seen[k] = (seen[k] ?? 0) + 1;
+        const key = seen[k] === 1 ? label : `${label} (${seen[k]})`;
+        (data[s.name] ??= {})[key] = value;
+      }),
+    );
+  });
+
+  return {
+    submittedAt: new Date().toISOString(),
+    email,
+    "user id": userId,
+    cvFileName,
+    fields, // flat list: [{ id, section, label, value }]
+    data, // grouped: { "Profile Information": { "Full name": "..." } }
+  };
+}
+
+/** The first bytes of a real PDF are "%PDF". */
+async function looksLikePdf(file: File): Promise<boolean> {
+  try {
+    const head = new Uint8Array(await file.slice(0, 5).arrayBuffer());
+    return String.fromCharCode(...head).startsWith("%PDF");
+  } catch {
+    return false;
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* Icons                                                               */
+/* ------------------------------------------------------------------ */
+const ico = {
+  width: 18,
+  height: 18,
   viewBox: "0 0 24 24",
   fill: "none",
-  stroke: "#ffffff",
-  strokeWidth: 2,
+  stroke: "currentColor",
+  strokeWidth: 1.9,
   strokeLinecap: "round" as const,
   strokeLinejoin: "round" as const,
   "aria-hidden": true,
 };
-const TABS: { href: string; label: string; icon: ReactNode }[] = [
-  { href: "#s0", label: "Upload CV", icon: <svg {...TAB_ICON_PROPS}><path d="M12 16V4M7 9l5-5 5 5M4 20h16" /></svg> },
-  { href: "#s1", label: "Profile Information", icon: <svg {...TAB_ICON_PROPS}><circle cx="12" cy="8" r="4" /><path d="M4 21c0-4 4-7 8-7s8 3 8 7" /></svg> },
-  { href: "#s2", label: "Education", icon: <svg {...TAB_ICON_PROPS}><path d="M2 9l10-5 10 5-10 5z" /><path d="M6 11v5c3 2 9 2 12 0v-5" /></svg> },
-  { href: "#s3", label: "Projects", icon: <svg {...TAB_ICON_PROPS}><path d="M3 6h7l2 2h9v11H3z" /></svg> },
-  { href: "#s4", label: "Work Experience", icon: <svg {...TAB_ICON_PROPS}><rect x="3" y="7" width="18" height="13" rx="2" /><path d="M9 7V4h6v3M3 13h18" /></svg> },
-  { href: "#s5", label: "Certifications", icon: <svg {...TAB_ICON_PROPS}><circle cx="12" cy="9" r="6" /><path d="M8.5 14L7 22l5-3 5 3-1.5-8" /></svg> },
-  { href: "#s6", label: "Skills", icon: <svg {...TAB_ICON_PROPS}><path d="M12 3l2.7 5.6 6.1.9-4.4 4.3 1 6.1L12 17l-5.4 2.9 1-6.1L3.2 9.5l6.1-.9z" /></svg> },
-  { href: "#s7", label: "Cover Letter", icon: <svg {...TAB_ICON_PROPS}><rect x="3" y="5" width="18" height="14" rx="2" /><path d="M3 7l9 6 9-6" /></svg> },
-  { href: "#s8", label: "CV Preview", icon: <svg {...TAB_ICON_PROPS}><path d="M2 12s4-7 10-7 10 7 10 7-4 7-10 7S2 12 2 12z" /><circle cx="12" cy="12" r="3" /></svg> },
-];
-const TAB_W = 164;
-const TAB_STEP = 154;
-const TAB_END_PAD = 620; // free space after the last arrow so it can scroll to the centre
-const TAB_ROW_W = TAB_START + (TABS.length - 1) * TAB_STEP + TAB_W + TAB_END_PAD;
-
-type NeonUpload = {
-  uploading: boolean;
-  dragActive: boolean;
-  error: string;
-  fileName: string;
-  filledCount: number;
-  onPick: () => void;
-  onDragOver: (e: DragEvent<HTMLDivElement>) => void;
-  onDragLeave: (e: DragEvent<HTMLDivElement>) => void;
-  onDrop: (e: DragEvent<HTMLDivElement>) => void;
+const ICONS: Record<string, ReactNode> = {
+  s0: <svg {...ico}><path d="M12 16V4M7 9l5-5 5 5M4 20h16" /></svg>,
+  s1: <svg {...ico}><circle cx="12" cy="8" r="4" /><path d="M4 21c0-4 4-7 8-7s8 3 8 7" /></svg>,
+  s2: <svg {...ico}><path d="M2 9l10-5 10 5-10 5z" /><path d="M6 11v5c3 2 9 2 12 0v-5" /></svg>,
+  s3: <svg {...ico}><path d="M3 6h7l2 2h9v11H3z" /></svg>,
+  s4: <svg {...ico}><rect x="3" y="7" width="18" height="13" rx="2" /><path d="M9 7V4h6v3M3 13h18" /></svg>,
+  s5: <svg {...ico}><circle cx="12" cy="9" r="6" /><path d="M8.5 14L7 22l5-3 5 3-1.5-8" /></svg>,
+  s6: <svg {...ico}><path d="M12 3l2.7 5.6 6.1.9-4.4 4.3 1 6.1L12 17l-5.4 2.9 1-6.1L3.2 9.5l6.1-.9z" /></svg>,
+  /* s7: <svg {...ico}><rect x="3" y="5" width="18" height="14" rx="2" /><path d="M3 7l9 6 9-6" /></svg>, */
+  /* s8: <svg {...ico}><path d="M2 12s4-7 10-7 10 7 10 7-4 7-10 7S2 12 2 12z" /><circle cx="12" cy="12" r="3" /></svg>, */
 };
 
-type NeonSubmit = {
-  submitting: boolean;
-  status: "idle" | "success" | "error";
-  message: string;
-  onSubmit: () => void;
-};
+const Spinner = () => (
+  <svg className="h-6 w-6 animate-spin text-[#2b5cff]" viewBox="0 0 24 24" fill="none" aria-hidden>
+    <circle cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="3" className="opacity-25" />
+    <path d="M22 12a10 10 0 0 0-10-10" stroke="currentColor" strokeWidth="3" strokeLinecap="round" />
+  </svg>
+);
 
-function NeonTimelineForm({ upload, submit, ctx }: { upload: NeonUpload; submit: NeonSubmit; ctx: NeonCtxType }) {
-  useEffect(() => {
-    let last = -1;
+/* ------------------------------------------------------------------ */
+/* Form pieces                                                         */
+/* ------------------------------------------------------------------ */
+const inputCls =
+  "w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-800 placeholder:text-slate-400 focus:border-[#2b5cff] focus:outline-none focus:ring-2 focus:ring-[#2b5cff]/15";
 
-    const ctr = (i: number) => {
-      const bar = document.getElementById("tabbar");
-      const el = document.querySelectorAll<HTMLElement>(".tb")[i];
-      if (bar && el) bar.scrollTo({ left: el.offsetLeft + 82 - bar.clientWidth / 2, behavior: "smooth" });
-    };
+function FieldInput({
+  def,
+  value,
+  auto,
+  onChange,
+}: {
+  def: FieldDef;
+  value: string;
+  auto: boolean;
+  onChange: (id: string, v: string) => void;
+}) {
+  const [id, label, ph, rows] = def;
+  return (
+    <div className={rows ? "sm:col-span-2 lg:col-span-3" : ""}>
+      <label htmlFor={`f_${id}`} className="mb-1 flex items-center gap-2 text-xs font-medium text-slate-600">
+        {label}
+        {auto && value ? (
+          <span className="rounded bg-emerald-50 px-1.5 py-px text-[10px] font-semibold text-emerald-700">From your CV</span>
+        ) : null}
+      </label>
+      {rows ? (
+        <textarea
+          id={`f_${id}`}
+          rows={rows}
+          value={value}
+          placeholder={ph}
+          autoComplete="off"
+          onChange={(e) => onChange(id, e.target.value)}
+          className={`${inputCls} resize-y leading-relaxed`}
+        />
+      ) : (
+        <input
+          id={`f_${id}`}
+          type="text"
+          value={value}
+          placeholder={ph}
+          autoComplete="off"
+          onChange={(e) => onChange(id, e.target.value)}
+          className={inputCls}
+        />
+      )}
+    </div>
+  );
+}
 
-    const upd = () => {
-      let k = 0;
-      for (let i = 0; i < 9; i++) {
-        const e = document.getElementById("s" + i);
-        if (e && e.getBoundingClientRect().top <= 240) k = i;
-      }
-      document.querySelectorAll(".tb").forEach((t, idx) => t.classList.toggle("on", idx === k));
-      if (k !== last) {
-        last = k;
-        ctr(k);
-      }
-    };
+function GroupBlock({
+  group,
+  values,
+  filled,
+  onChange,
+}: {
+  group: GroupDef;
+  values: Record<string, string>;
+  filled: Record<string, boolean>;
+  onChange: (id: string, v: string) => void;
+}) {
+  return (
+    <div>
+      <h3 className="mb-3 text-xs font-semibold uppercase tracking-wide text-slate-400">{group.title}</h3>
+      <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
+        {group.fields.map((f) => (
+          <FieldInput key={f[0]} def={f} value={values[f[0]] ?? ""} auto={!!filled[f[0]]} onChange={onChange} />
+        ))}
+      </div>
+    </div>
+  );
+}
 
-    const tabs = Array.from(document.querySelectorAll<HTMLElement>(".tb"));
-    const clickHandlers = tabs.map((_, i) => () => ctr(i));
-    tabs.forEach((el, i) => el.addEventListener("click", clickHandlers[i]));
-    document.addEventListener("scroll", upd, true);
-    window.addEventListener("resize", upd);
-    upd();
-
-    return () => {
-      tabs.forEach((el, i) => el.removeEventListener("click", clickHandlers[i]));
-      document.removeEventListener("scroll", upd, true);
-      window.removeEventListener("resize", upd);
-    };
-  }, []);
+function SectionCard({
+  section,
+  values,
+  filled,
+  onChange,
+  expanded,
+  onToggle,
+  top,
+  footer,
+}: {
+  section: SectionDef;
+  values: Record<string, string>;
+  filled: Record<string, boolean>;
+  onChange: (id: string, v: string) => void;
+  expanded: boolean;
+  onToggle: () => void;
+  top?: ReactNode;
+  footer?: ReactNode;
+}) {
+  const primary = section.groups.filter((g) => !g.extra);
+  const extras = section.groups.filter((g) => g.extra);
+  const extraFilled = extras.reduce((n, g) => n + g.fields.filter((f) => (values[f[0]] ?? "").trim()).length, 0);
 
   return (
-    <NeonCtx.Provider value={ctx}>
-      <style>{NEON_CSS}</style>
-<div id="s-top" style={{ width: "100%", minHeight: "100vh", background: "#ffffff", padding: "0 0 90px", boxSizing: "border-box" }}>
-<a id="uptop" href="#s-top" aria-label="Back to top" style={{ position: "fixed", right: "28px", bottom: "28px", zIndex: "50", width: "56px", height: "56px", borderRadius: "50%", display: "flex", alignItems: "center", justifyContent: "center", textDecoration: "none", cursor: "pointer", background: "#ffffff", border: "2px solid " + BLUE, boxSizing: "border-box" }}><svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke={BLUE} strokeWidth="2.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M12 19V5M5 12l7-7 7 7"/></svg></a>
-<div id="tabbar" style={{ position: "sticky", top: "0", zIndex: "40", background: "#ffffff", height: "190px", overflowX: "auto", overflowY: "hidden", scrollbarWidth: "none" }}>
-<div style={{ position: "relative", width: TAB_ROW_W + "px", height: "190px" }}>
-{TABS.map((t, i) => (
-  <a
-    key={t.href}
-    href={t.href}
-    className="tb"
-    style={{ display: "block", textDecoration: "none", cursor: "pointer", position: "absolute", left: TAB_START + i * TAB_STEP + "px", top: "62px", width: TAB_W + "px", height: "76px", filter: `drop-shadow(0 7px 0 ${SIDEBAR_DARK}) drop-shadow(0 14px 9px rgba(0,0,0,.3))` }}
-  >
-    <div style={{ width: TAB_W + "px", height: "76px", background: `linear-gradient(180deg,#1c2256 0,${SIDEBAR_COLOR} 38%,#080c26 100%)`, clipPath: "polygon(0 0,88% 0,100% 50%,88% 100%,0 100%,12% 50%)", display: "flex", alignItems: "center", justifyContent: "center", gap: "4px", padding: "0 20px 0 26px", boxSizing: "border-box" }}>
-      <div style={{ flex: "none" }}>{t.icon}</div>
-      <div style={{ fontSize: "12.5px", fontWeight: "700", lineHeight: "1.15", color: "#ffffff", textAlign: "left" }}>{t.label}</div>
-    </div>
-  </a>
-))}
-</div></div>
-<div style={{ width: "640px", margin: "28px auto 0", boxSizing: "border-box", padding: "34px 36px", borderRadius: "24px", background: "#ffffff", border: "1.5px solid " + BLUE }}>
-<div style={{ fontSize: "24px", fontWeight: "800", color: "#0b1024", marginLeft: "4px" }}>Build your CV</div>
-<div style={{ fontSize: "13px", color: "#6b7390", margin: "4px 0 26px 4px" }}>Complete every section below · 9 steps in one form</div>
-<div id="s0" style={{ scrollMarginTop: "210px", marginTop: "0px" }}><div style={{ display: "flex", alignItems: "center", gap: "14px", margin: "0 0 20px" }}><div style={{ flex: "none", width: "46px", height: "46px", borderRadius: "50%", background: "#ffffff", border: "1.5px solid " + BLUE, boxSizing: "border-box", display: "flex", alignItems: "center", justifyContent: "center" }}><svg width="23" height="23" viewBox="0 0 24 24" fill="none" stroke={BLUE} strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M12 16V4M7 9l5-5 5 5M4 20h16"/></svg></div><div><div style={{ fontSize: "19px", fontWeight: "800", color: "#0b1024" }}>Upload CV</div><div style={{ fontSize: "12px", color: "#6b7390", marginTop: "2px" }}>Step 1 of 9 · Start with your existing CV</div></div></div><div className="sh" style={{ "--c": "#22b8ff" } as CSSProperties}>Upload file<i></i></div>
-<div className="sg">
-<div
-  onClick={() => !upload.uploading && upload.onPick()}
-  onDragOver={upload.onDragOver}
-  onDragEnter={upload.onDragOver}
-  onDragLeave={upload.onDragLeave}
-  onDrop={upload.onDrop}
-  role="button"
-  tabIndex={0}
-  onKeyDown={(e) => { if ((e.key === "Enter" || e.key === " ") && !upload.uploading) upload.onPick(); }}
-  style={{ height: "190px", borderRadius: "16px", border: "2px dashed " + (upload.error ? "#ff3d6e" : BLUE), background: upload.dragActive ? "#eef3ff" : "#ffffff", display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", gap: "8px", cursor: upload.uploading ? "progress" : "pointer", textAlign: "center", padding: "0 16px", boxSizing: "border-box" }}
->
-  <div style={{ width: "54px", height: "54px", borderRadius: "50%", background: "#ffffff", border: "1.5px solid " + BLUE, boxSizing: "border-box", display: "flex", alignItems: "center", justifyContent: "center" }}><svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke={BLUE} strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M12 16V4M7 9l5-5 5 5M4 20h16"/></svg></div>
-  {upload.uploading ? (
-    <>
-      <div style={{ fontSize: "15px", fontWeight: 800, color: "#0b1024" }}>Reading your CV...</div>
-      <div style={{ fontSize: "12px", color: "#6b7390" }}>{upload.fileName} · this can take a few seconds</div>
-    </>
-  ) : (
-    <>
-      <div style={{ fontSize: "15px", fontWeight: 800, color: "#0b1024" }}>{upload.fileName ? upload.fileName : "Drag & drop your CV here, or click to upload"}</div>
-      <div style={{ fontSize: "12px", color: "#6b7390" }}>{upload.filledCount > 0 ? `Filled ${upload.filledCount} fields from your CV - review them below` : `PDF only · up to ${MAX_FILE_MB} MB`}</div>
-    </>
-  )}
-  {upload.error && <div role="alert" style={{ fontSize: "12px", fontWeight: 700, color: "#d6204f" }}>{upload.error}</div>}
-</div>
-</div>
-<div className="sh" style={{ "--c": "#22b8ff" } as CSSProperties}>Import from link<i></i></div>
-<div className="sg">
-<Fld id="s0_0" label="LinkedIn profile URL" c="#22b8ff" ph="linkedin.com/in/janedoe" />
-<Fld id="s0_1" label="Online CV / portfolio link" c="#22b8ff" ph="https://" />
-</div>
-<div className="sh" style={{ "--c": "#22b8ff" } as CSSProperties}>Parsing options<i></i></div>
-<div className="sg">
-<Fld id="s0_2" label="Language" c="#22b8ff" ph="English" />
-<Fld id="s0_3" label="Auto-fill sections" c="#22b8ff" ph="All sections" />
-</div>
-<div className="sh" style={{ "--c": "#22b8ff" } as CSSProperties}>Document details<i></i></div>
-<div className="sg">
-<Fld id="s0_4" label="CV title" c="#22b8ff" ph="Jane Doe - Product Designer" />
-<Fld id="s0_5" label="Target role" c="#22b8ff" ph="Senior Product Designer" />
-</div>
-<div className="sh" style={{ "--c": "#22b8ff" } as CSSProperties}>Notes<i></i></div>
-<div className="sg">
-<Fld id="s0_17" label="Notes about this CV" c="#22b8ff" ph="Anything the parser should know, e.g. career gap, name change..." h={90} />
-</div>
-</div><div id="s1" style={{ scrollMarginTop: "210px", marginTop: "30px" }}><div style={{ display: "flex", alignItems: "center", gap: "14px", margin: "0 0 20px" }}><div style={{ flex: "none", width: "46px", height: "46px", borderRadius: "50%", background: "#ffffff", border: "1.5px solid " + BLUE, boxSizing: "border-box", display: "flex", alignItems: "center", justifyContent: "center" }}><svg width="23" height="23" viewBox="0 0 24 24" fill="none" stroke={BLUE} strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><circle cx="12" cy="8" r="4"/><path d="M4 21c0-4 4-7 8-7s8 3 8 7"/></svg></div><div><div style={{ fontSize: "19px", fontWeight: "800", color: "#0b1024" }}>Profile Information</div><div style={{ fontSize: "12px", color: "#6b7390", marginTop: "2px" }}>Step 2 of 9 · Tell us about yourself</div></div></div><div className="sh" style={{ "--c": "#4d7bff" } as CSSProperties}>Personal details<i></i></div>
-<div className="sg">
-<Fld id="s1_0" label="Full name" c="#4d7bff" ph="Jane Doe" />
-<Fld id="s1_1" label="Headline" c="#4d7bff" ph="Product Designer" />
-<Fld id="s1_2" label="Date of birth" c="#4d7bff" ph="DD / MM / YYYY" />
-</div>
-<div className="sh" style={{ "--c": "#4d7bff" } as CSSProperties}>Contact<i></i></div>
-<div className="sg">
-<Fld id="s1_3" label="Email" c="#4d7bff" ph="jane@email.com" />
-<Fld id="s1_4" label="Phone" c="#4d7bff" ph="+880 1700 000000" />
-<Fld id="s1_5" label="Location" c="#4d7bff" ph="Dhaka, Bangladesh" />
-</div>
-<div className="sh" style={{ "--c": "#4d7bff" } as CSSProperties}>Online presence<i></i></div>
-<div className="sg">
-<Fld id="s1_6" label="LinkedIn" c="#4d7bff" ph="linkedin.com/in/janedoe" />
-<Fld id="s1_7" label="Portfolio website" c="#4d7bff" ph="janedoe.com" />
-</div>
-<div className="sh" style={{ "--c": "#4d7bff" } as CSSProperties}>About you<i></i></div>
-<div className="sg">
-<Fld id="s1_9" label="Professional summary" c="#4d7bff" ph="Write a short summary about your experience, strengths and goals..." h={104} />
-</div>
-<div className="sh" style={{ "--c": "#4d7bff" } as CSSProperties}>Address<i></i></div>
-<div className="sg">
-<Fld id="s1_10" label="Street address" c="#4d7bff" ph="House 12, Road 5" />
-<Fld id="s1_11" label="City" c="#4d7bff" ph="Dhaka" />
-<Fld id="s1_12" label="Postal code" c="#4d7bff" ph="1212" />
-<Fld id="s1_13" label="Country" c="#4d7bff" ph="Bangladesh" />
-</div>
-<div className="sh" style={{ "--c": "#4d7bff" } as CSSProperties}>Preferences<i></i></div>
-<div className="sg">
-<Fld id="s1_14" label="Preferred contact method" c="#4d7bff" ph="Email" />
-<Fld id="s1_15" label="Availability" c="#4d7bff" ph="Immediately" />
-<Fld id="s1_16" label="Expected salary" c="#4d7bff" ph="$60,000 / year" />
-</div>
-<div className="sh" style={{ "--c": "#4d7bff" } as CSSProperties}>Identity<i></i></div>
-<div className="sg">
-<Fld id="s1_17" label="Middle name" c="#4d7bff" ph="Ahmed" />
-<Fld id="s1_18" label="Preferred name" c="#4d7bff" ph="Jane" />
-<Fld id="s1_19" label="Gender" c="#4d7bff" ph="Female" />
-<Fld id="s1_20" label="Nationality" c="#4d7bff" ph="Bangladeshi" />
-<Fld id="s1_21" label="Marital status" c="#4d7bff" ph="Single" />
-<Fld id="s1_22" label="Passport / ID number" c="#4d7bff" ph="XX0000000" />
-</div>
-<div className="sh" style={{ "--c": "#4d7bff" } as CSSProperties}>Work authorisation<i></i></div>
-<div className="sg">
-<Fld id="s1_23" label="Work permit status" c="#4d7bff" ph="Citizen" />
-<Fld id="s1_24" label="Willing to relocate" c="#4d7bff" ph="Yes" />
-<Fld id="s1_25" label="Willing to travel" c="#4d7bff" ph="Up to 25%" />
-<Fld id="s1_26" label="Notice period" c="#4d7bff" ph="30 days" />
-</div>
-<div className="sh" style={{ "--c": "#4d7bff" } as CSSProperties}>Social links<i></i></div>
-<div className="sg">
-<Fld id="s1_27" label="Twitter / X" c="#4d7bff" ph="x.com/janedoe" />
-<Fld id="s1_28" label="Behance" c="#4d7bff" ph="behance.net/janedoe" />
-<Fld id="s1_29" label="Dribbble" c="#4d7bff" ph="dribbble.com/janedoe" />
-<Fld id="s1_30" label="Medium" c="#4d7bff" ph="medium.com/@janedoe" />
-</div>
-</div><div id="s2" style={{ scrollMarginTop: "210px", marginTop: "30px" }}><div style={{ display: "flex", alignItems: "center", gap: "14px", margin: "0 0 20px" }}><div style={{ flex: "none", width: "46px", height: "46px", borderRadius: "50%", background: "#ffffff", border: "1.5px solid " + BLUE, boxSizing: "border-box", display: "flex", alignItems: "center", justifyContent: "center" }}><svg width="23" height="23" viewBox="0 0 24 24" fill="none" stroke={BLUE} strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M2 9l10-5 10 5-10 5z"/><path d="M6 11v5c3 2 9 2 12 0v-5"/></svg></div><div><div style={{ fontSize: "19px", fontWeight: "800", color: "#0b1024" }}>Education</div><div style={{ fontSize: "12px", color: "#6b7390", marginTop: "2px" }}>Step 3 of 9 · Your academic background</div></div></div><div className="sh" style={{ "--c": "#9b5cff" } as CSSProperties}>Degree<i></i></div>
-<div className="sg">
-<Fld id="s2_0" label="Institution" c="#9b5cff" ph="University of Dhaka" />
-<Fld id="s2_1" label="Degree" c="#9b5cff" ph="Bachelor of Science" />
-<Fld id="s2_2" label="Field of study" c="#9b5cff" ph="Computer Science" />
-</div>
-<div className="sh" style={{ "--c": "#9b5cff" } as CSSProperties}>Duration<i></i></div>
-<div className="sg">
-<Fld id="s2_3" label="Start date" c="#9b5cff" ph="MM / YYYY" />
-<Fld id="s2_4" label="End date" c="#9b5cff" ph="MM / YYYY" />
-<Fld id="s2_5" label="Grade / CGPA" c="#9b5cff" ph="3.80 / 4.00" />
-</div>
-<div className="sh" style={{ "--c": "#9b5cff" } as CSSProperties}>Details<i></i></div>
-<div className="sg">
-<Fld id="s2_6" label="Achievements &amp; activities" c="#9b5cff" ph="Honors, clubs, thesis, relevant coursework..." h={104} />
-</div>
-<div className="sh" style={{ "--c": "#9b5cff" } as CSSProperties}>Awards &amp; honors<i></i></div>
-<div className="sg">
-<Fld id="s2_7" label="Award title" c="#9b5cff" ph="Dean's List" />
-<Fld id="s2_8" label="Awarded by" c="#9b5cff" ph="University of Dhaka" />
-<Fld id="s2_9" label="Year" c="#9b5cff" ph="2022" />
-</div>
-<div className="sh" style={{ "--c": "#9b5cff" } as CSSProperties}>Courses<i></i></div>
-<div className="sg">
-<Fld id="s2_10" label="Course name" c="#9b5cff" ph="Machine Learning" />
-<Fld id="s2_11" label="Platform" c="#9b5cff" ph="Coursera" />
-<Fld id="s2_12" label="Completion date" c="#9b5cff" ph="MM / YYYY" />
-</div>
-<div className="sh" style={{ "--c": "#9b5cff" } as CSSProperties}>Secondary education<i></i></div>
-<div className="sg">
-<Fld id="s2_13" label="School name" c="#9b5cff" ph="Dhaka College" />
-<Fld id="s2_14" label="Board / curriculum" c="#9b5cff" ph="HSC" />
-<Fld id="s2_15" label="Group / stream" c="#9b5cff" ph="Science" />
-<Fld id="s2_16" label="Passing year" c="#9b5cff" ph="2018" />
-<Fld id="s2_17" label="GPA" c="#9b5cff" ph="5.00 / 5.00" />
-</div>
-<div className="sh" style={{ "--c": "#9b5cff" } as CSSProperties}>Postgraduate<i></i></div>
-<div className="sg">
-<Fld id="s2_18" label="Institution" c="#9b5cff" ph="BRAC University" />
-<Fld id="s2_19" label="Degree" c="#9b5cff" ph="Master of Science" />
-<Fld id="s2_20" label="Thesis title" c="#9b5cff" ph="Human-centred design systems" />
-<Fld id="s2_21" label="Supervisor" c="#9b5cff" ph="Prof. A. Rahman" />
-</div>
-<div className="sh" style={{ "--c": "#9b5cff" } as CSSProperties}>Extracurricular<i></i></div>
-<div className="sg">
-<Fld id="s2_22" label="Clubs &amp; societies" c="#9b5cff" ph="Design Society, Robotics Club" />
-<Fld id="s2_23" label="Volunteering" c="#9b5cff" ph="Teach For Bangladesh" />
-<Fld id="s2_24" label="Other academic notes" c="#9b5cff" ph="Scholarships, exchange programs, publications..." h={90} />
-</div>
-</div><div id="s3" style={{ scrollMarginTop: "210px", marginTop: "30px" }}><div style={{ display: "flex", alignItems: "center", gap: "14px", margin: "0 0 20px" }}><div style={{ flex: "none", width: "46px", height: "46px", borderRadius: "50%", background: "#ffffff", border: "1.5px solid " + BLUE, boxSizing: "border-box", display: "flex", alignItems: "center", justifyContent: "center" }}><svg width="23" height="23" viewBox="0 0 24 24" fill="none" stroke={BLUE} strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M3 6h7l2 2h9v11H3z"/></svg></div><div><div style={{ fontSize: "19px", fontWeight: "800", color: "#0b1024" }}>Projects</div><div style={{ fontSize: "12px", color: "#6b7390", marginTop: "2px" }}>Step 4 of 9 · Show what you have built</div></div></div><div className="sh" style={{ "--c": "#ff2bd6" } as CSSProperties}>Project info<i></i></div>
-<div className="sg">
-<Fld id="s3_0" label="Project title" c="#ff2bd6" ph="Neon CV Builder" />
-<Fld id="s3_1" label="Your role" c="#ff2bd6" ph="Lead Developer" />
-<Fld id="s3_2" label="Project link" c="#ff2bd6" ph="github.com/janedoe/project" />
-</div>
-<div className="sh" style={{ "--c": "#ff2bd6" } as CSSProperties}>Timeline<i></i></div>
-<div className="sg">
-<Fld id="s3_3" label="Start date" c="#ff2bd6" ph="MM / YYYY" />
-<Fld id="s3_4" label="End date" c="#ff2bd6" ph="MM / YYYY" />
-</div>
-<div className="sh" style={{ "--c": "#ff2bd6" } as CSSProperties}>Description<i></i></div>
-<div className="sg">
-<Fld id="s3_5" label="Technologies used" c="#ff2bd6" ph="React, Node.js, PostgreSQL" />
-<Fld id="s3_6" label="What did you build?" c="#ff2bd6" ph="Describe the problem, your work and the result..." h={104} />
-</div>
-<div className="sh" style={{ "--c": "#ff2bd6" } as CSSProperties}>Team &amp; impact<i></i></div>
-<div className="sg">
-<Fld id="s3_7" label="Team size" c="#ff2bd6" ph="5" />
-<Fld id="s3_8" label="Key result" c="#ff2bd6" ph="Reached 10,000 users" />
-<Fld id="s3_9" label="Client / company" c="#ff2bd6" ph="Acme Inc." />
-</div>
-<div className="sh" style={{ "--c": "#ff2bd6" } as CSSProperties}>Media<i></i></div>
-<div className="sg">
-<Fld id="s3_10" label="Live demo link" c="#ff2bd6" ph="https://demo.example.com" />
-<Fld id="s3_11" label="Screenshot URL" c="#ff2bd6" ph="https://img.example.com/shot.png" />
-</div>
-<div className="sh" style={{ "--c": "#ff2bd6" } as CSSProperties}>Project details<i></i></div>
-<div className="sg">
-<Fld id="s3_12" label="Project category" c="#ff2bd6" ph="Web application" />
-<Fld id="s3_13" label="Project status" c="#ff2bd6" ph="Completed" />
-<Fld id="s3_14" label="Client" c="#ff2bd6" ph="Acme Inc." />
-<Fld id="s3_15" label="Budget" c="#ff2bd6" ph="$20,000" />
-<Fld id="s3_16" label="Duration" c="#ff2bd6" ph="6 months" />
-</div>
-<div className="sh" style={{ "--c": "#ff2bd6" } as CSSProperties}>Contribution<i></i></div>
-<div className="sg">
-<Fld id="s3_17" label="Responsibilities" c="#ff2bd6" ph="Design, frontend, testing" />
-<Fld id="s3_18" label="Methodology" c="#ff2bd6" ph="Agile / Scrum" />
-<Fld id="s3_19" label="Version control" c="#ff2bd6" ph="Git / GitHub" />
-<Fld id="s3_20" label="Hosting platform" c="#ff2bd6" ph="AWS" />
-</div>
-<div className="sh" style={{ "--c": "#ff2bd6" } as CSSProperties}>Outcomes<i></i></div>
-<div className="sg">
-<Fld id="s3_21" label="Users reached" c="#ff2bd6" ph="10,000+" />
-<Fld id="s3_22" label="Revenue impact" c="#ff2bd6" ph="+18%" />
-<Fld id="s3_23" label="Awards or recognition" c="#ff2bd6" ph="Best Product 2023" />
-<Fld id="s3_24" label="Lessons learned" c="#ff2bd6" ph="What went well and what you would do differently..." h={90} />
-</div>
-</div><div id="s4" style={{ scrollMarginTop: "210px", marginTop: "30px" }}><div style={{ display: "flex", alignItems: "center", gap: "14px", margin: "0 0 20px" }}><div style={{ flex: "none", width: "46px", height: "46px", borderRadius: "50%", background: "#ffffff", border: "1.5px solid " + BLUE, boxSizing: "border-box", display: "flex", alignItems: "center", justifyContent: "center" }}><svg width="23" height="23" viewBox="0 0 24 24" fill="none" stroke={BLUE} strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><rect x="3" y="7" width="18" height="13" rx="2"/><path d="M9 7V4h6v3M3 13h18"/></svg></div><div><div style={{ fontSize: "19px", fontWeight: "800", color: "#0b1024" }}>Work Experience</div><div style={{ fontSize: "12px", color: "#6b7390", marginTop: "2px" }}>Step 5 of 9 · Where you have worked</div></div></div><div className="sh" style={{ "--c": "#ff3d6e" } as CSSProperties}>Position<i></i></div>
-<div className="sg">
-<Fld id="s4_0" label="Job title" c="#ff3d6e" ph="Senior Product Designer" />
-<Fld id="s4_1" label="Company" c="#ff3d6e" ph="Acme Inc." />
-<Fld id="s4_2" label="Location" c="#ff3d6e" ph="Dhaka, Bangladesh" />
-</div>
-<div className="sh" style={{ "--c": "#ff3d6e" } as CSSProperties}>Duration<i></i></div>
-<div className="sg">
-<Fld id="s4_3" label="Start date" c="#ff3d6e" ph="MM / YYYY" />
-<Fld id="s4_4" label="End date" c="#ff3d6e" ph="Present" />
-<Fld id="s4_5" label="Employment type" c="#ff3d6e" ph="Full-time" />
-</div>
-<div className="sh" style={{ "--c": "#ff3d6e" } as CSSProperties}>Responsibilities<i></i></div>
-<div className="sg">
-<Fld id="s4_6" label="Key achievements" c="#ff3d6e" ph="Led a team of 5, increased conversion by 32%..." h={104} />
-</div>
-<div className="sh" style={{ "--c": "#ff3d6e" } as CSSProperties}>Tools &amp; team<i></i></div>
-<div className="sg">
-<Fld id="s4_7" label="Tools used" c="#ff3d6e" ph="Figma, React, Jira" />
-<Fld id="s4_8" label="Team size" c="#ff3d6e" ph="8" />
-<Fld id="s4_9" label="Reported to" c="#ff3d6e" ph="Head of Design" />
-</div>
-<div className="sh" style={{ "--c": "#ff3d6e" } as CSSProperties}>Reference<i></i></div>
-<div className="sg">
-<Fld id="s4_10" label="Referee name" c="#ff3d6e" ph="Sarah Khan" />
-<Fld id="s4_11" label="Referee email" c="#ff3d6e" ph="sarah@acme.com" />
-<Fld id="s4_12" label="Referee phone" c="#ff3d6e" ph="+880 1800 000000" />
-</div>
-<div className="sh" style={{ "--c": "#ff3d6e" } as CSSProperties}>Company details<i></i></div>
-<div className="sg">
-<Fld id="s4_13" label="Company website" c="#ff3d6e" ph="acme.com" />
-<Fld id="s4_14" label="Industry" c="#ff3d6e" ph="Software / SaaS" />
-<Fld id="s4_15" label="Company size" c="#ff3d6e" ph="201 - 500 employees" />
-<Fld id="s4_16" label="Department" c="#ff3d6e" ph="Design &amp; Product" />
-</div>
-<div className="sh" style={{ "--c": "#ff3d6e" } as CSSProperties}>Compensation<i></i></div>
-<div className="sg">
-<Fld id="s4_17" label="Starting salary" c="#ff3d6e" ph="$45,000" />
-<Fld id="s4_18" label="Final salary" c="#ff3d6e" ph="$60,000" />
-<Fld id="s4_19" label="Bonuses" c="#ff3d6e" ph="10% annual" />
-<Fld id="s4_20" label="Reason for leaving" c="#ff3d6e" ph="Career growth" />
-</div>
-<div className="sh" style={{ "--c": "#ff3d6e" } as CSSProperties}>Role scope<i></i></div>
-<div className="sg">
-<Fld id="s4_21" label="Employment status" c="#ff3d6e" ph="Full-time, on-site" />
-<Fld id="s4_22" label="Direct reports" c="#ff3d6e" ph="5" />
-<Fld id="s4_23" label="Budget owned" c="#ff3d6e" ph="$150,000" />
-<Fld id="s4_24" label="Key tools" c="#ff3d6e" ph="Figma, Jira, Notion" />
-<Fld id="s4_25" label="Major accomplishments" c="#ff3d6e" ph="Shipped 3 products, reduced churn by 14%..." h={90} />
-</div>
-</div><div id="s5" style={{ scrollMarginTop: "210px", marginTop: "30px" }}><div style={{ display: "flex", alignItems: "center", gap: "14px", margin: "0 0 20px" }}><div style={{ flex: "none", width: "46px", height: "46px", borderRadius: "50%", background: "#ffffff", border: "1.5px solid " + BLUE, boxSizing: "border-box", display: "flex", alignItems: "center", justifyContent: "center" }}><svg width="23" height="23" viewBox="0 0 24 24" fill="none" stroke={BLUE} strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><circle cx="12" cy="9" r="6"/><path d="M8.5 14L7 22l5-3 5 3-1.5-8"/></svg></div><div><div style={{ fontSize: "19px", fontWeight: "800", color: "#0b1024" }}>Certifications</div><div style={{ fontSize: "12px", color: "#6b7390", marginTop: "2px" }}>Step 6 of 9 · Licences and credentials</div></div></div><div className="sh" style={{ "--c": "#ff8a1f" } as CSSProperties}>Certificate<i></i></div>
-<div className="sg">
-<Fld id="s5_0" label="Certification name" c="#ff8a1f" ph="AWS Certified Developer" />
-<Fld id="s5_1" label="Issuing organisation" c="#ff8a1f" ph="Amazon Web Services" />
-<Fld id="s5_2" label="Credential ID" c="#ff8a1f" ph="ABC-123-XYZ" />
-</div>
-<div className="sh" style={{ "--c": "#ff8a1f" } as CSSProperties}>Validity<i></i></div>
-<div className="sg">
-<Fld id="s5_3" label="Issue date" c="#ff8a1f" ph="MM / YYYY" />
-<Fld id="s5_4" label="Expiry date" c="#ff8a1f" ph="MM / YYYY" />
-</div>
-<div className="sh" style={{ "--c": "#ff8a1f" } as CSSProperties}>Verification<i></i></div>
-<div className="sg">
-<Fld id="s5_5" label="Credential URL" c="#ff8a1f" ph="https://verify.example.com/abc" />
-</div>
-<div className="sh" style={{ "--c": "#ff8a1f" } as CSSProperties}>Skills covered<i></i></div>
-<div className="sg">
-<Fld id="s5_6" label="Topics covered" c="#ff8a1f" ph="Cloud, Serverless, Security" />
-<Fld id="s5_7" label="Score / grade" c="#ff8a1f" ph="92%" />
-</div>
-<div className="sh" style={{ "--c": "#ff8a1f" } as CSSProperties}>Notes<i></i></div>
-<div className="sg">
-<Fld id="s5_8" label="Additional notes" c="#ff8a1f" ph="Anything employers should know about this credential..." h={90} />
-</div>
-<div className="sh" style={{ "--c": "#ff8a1f" } as CSSProperties}>Issuer details<i></i></div>
-<div className="sg">
-<Fld id="s5_9" label="Issuer website" c="#ff8a1f" ph="aws.amazon.com" />
-<Fld id="s5_10" label="Issuer country" c="#ff8a1f" ph="United States" />
-<Fld id="s5_11" label="Certificate level" c="#ff8a1f" ph="Associate" />
-<Fld id="s5_12" label="Exam code" c="#ff8a1f" ph="DVA-C02" />
-</div>
-<div className="sh" style={{ "--c": "#ff8a1f" } as CSSProperties}>Training<i></i></div>
-<div className="sg">
-<Fld id="s5_13" label="Training provider" c="#ff8a1f" ph="A Cloud Guru" />
-<Fld id="s5_14" label="Study hours" c="#ff8a1f" ph="80" />
-<Fld id="s5_15" label="Exam date" c="#ff8a1f" ph="MM / YYYY" />
-<Fld id="s5_16" label="Retake count" c="#ff8a1f" ph="0" />
-</div>
-<div className="sh" style={{ "--c": "#ff8a1f" } as CSSProperties}>Renewal<i></i></div>
-<div className="sg">
-<Fld id="s5_17" label="Renewal required" c="#ff8a1f" ph="Every 3 years" />
-<Fld id="s5_18" label="Renewal date" c="#ff8a1f" ph="MM / YYYY" />
-<Fld id="s5_19" label="Continuing education credits" c="#ff8a1f" ph="20 CPE" />
-<Fld id="s5_20" label="Certificate status" c="#ff8a1f" ph="Active" />
-</div>
-</div><div id="s6" style={{ scrollMarginTop: "210px", marginTop: "30px" }}><div style={{ display: "flex", alignItems: "center", gap: "14px", margin: "0 0 20px" }}><div style={{ flex: "none", width: "46px", height: "46px", borderRadius: "50%", background: "#ffffff", border: "1.5px solid " + BLUE, boxSizing: "border-box", display: "flex", alignItems: "center", justifyContent: "center" }}><svg width="23" height="23" viewBox="0 0 24 24" fill="none" stroke={BLUE} strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M12 3l2.7 5.6 6.1.9-4.4 4.3 1 6.1L12 17l-5.4 2.9 1-6.1L3.2 9.5l6.1-.9z"/></svg></div><div><div style={{ fontSize: "19px", fontWeight: "800", color: "#0b1024" }}>Skills</div><div style={{ fontSize: "12px", color: "#6b7390", marginTop: "2px" }}>Step 7 of 9 · What you are good at</div></div></div><div className="sh" style={{ "--c": "#f2c200" } as CSSProperties}>Technical skills<i></i></div>
-<div className="sg">
-<Fld id="s6_0" label="Skill" c="#f2c200" ph="JavaScript" />
-<Fld id="s6_1" label="Proficiency" c="#f2c200" ph="Expert" />
-<Fld id="s6_2" label="Years of experience" c="#f2c200" ph="6" />
-</div>
-<div className="sh" style={{ "--c": "#f2c200" } as CSSProperties}>Soft skills<i></i></div>
-<div className="sg">
-<Fld id="s6_3" label="Skill" c="#f2c200" ph="Leadership" />
-<Fld id="s6_4" label="Proficiency" c="#f2c200" ph="Advanced" />
-</div>
-<div className="sh" style={{ "--c": "#f2c200" } as CSSProperties}>Languages<i></i></div>
-<div className="sg">
-<Fld id="s6_5" label="Language" c="#f2c200" ph="English" />
-<Fld id="s6_6" label="Level" c="#f2c200" ph="Fluent" />
-</div>
-<div className="sh" style={{ "--c": "#f2c200" } as CSSProperties}>Strengths summary<i></i></div>
-<div className="sg">
-<Fld id="s6_10" label="Describe your top strengths" c="#f2c200" ph="What makes you stand out in your field..." h={90} />
-</div>
-</div><div id="s7" style={{ scrollMarginTop: "210px", marginTop: "30px" }}><div style={{ display: "flex", alignItems: "center", gap: "14px", margin: "0 0 20px" }}><div style={{ flex: "none", width: "46px", height: "46px", borderRadius: "50%", background: "#ffffff", border: "1.5px solid " + BLUE, boxSizing: "border-box", display: "flex", alignItems: "center", justifyContent: "center" }}><svg width="23" height="23" viewBox="0 0 24 24" fill="none" stroke={BLUE} strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="M3 7l9 6 9-6"/></svg></div><div><div style={{ fontSize: "19px", fontWeight: "800", color: "#0b1024" }}>Cover Letter</div><div style={{ fontSize: "12px", color: "#6b7390", marginTop: "2px" }}>Step 8 of 9 · Introduce yourself to employers</div></div></div><div className="sh" style={{ "--c": "#7ddc1f" } as CSSProperties}>Recipient<i></i></div>
-<div className="sg">
-<Fld id="s7_0" label="Hiring manager name" c="#7ddc1f" ph="Mr. John Smith" />
-<Fld id="s7_1" label="Company name" c="#7ddc1f" ph="Acme Inc." />
-<Fld id="s7_2" label="Job title applying for" c="#7ddc1f" ph="Product Designer" />
-</div>
-<div className="sh" style={{ "--c": "#7ddc1f" } as CSSProperties}>Letter<i></i></div>
-<div className="sg">
-<Fld id="s7_3" label="Subject line" c="#7ddc1f" ph="Application for Product Designer" />
-<Fld id="s7_4" label="Letter body" c="#7ddc1f" ph="Dear Mr. Smith, I am excited to apply for..." h={190} />
-</div>
-<div className="sh" style={{ "--c": "#7ddc1f" } as CSSProperties}>Tone<i></i></div>
-<div className="sg">
-<Fld id="s7_5" label="Writing tone" c="#7ddc1f" ph="Professional" />
-<Fld id="s7_6" label="Length" c="#7ddc1f" ph="Medium" />
-</div>
-<div className="sh" style={{ "--c": "#7ddc1f" } as CSSProperties}>Opening<i></i></div>
-<div className="sg">
-<Fld id="s7_7" label="Greeting" c="#7ddc1f" ph="Dear Mr. Smith," />
-<Fld id="s7_8" label="Opening hook" c="#7ddc1f" ph="I was thrilled to see your opening for..." h={90} />
-</div>
-<div className="sh" style={{ "--c": "#7ddc1f" } as CSSProperties}>Closing<i></i></div>
-<div className="sg">
-<Fld id="s7_9" label="Closing line" c="#7ddc1f" ph="Thank you for your time and consideration." />
-<Fld id="s7_10" label="Signature name" c="#7ddc1f" ph="Jane Doe" />
-<Fld id="s7_11" label="Contact line" c="#7ddc1f" ph="jane@email.com · +880 1700 000000" />
-</div>
-<div className="sh" style={{ "--c": "#7ddc1f" } as CSSProperties}>Sender details<i></i></div>
-<div className="sg">
-<Fld id="s7_12" label="Your full name" c="#7ddc1f" ph="Jane Doe" />
-<Fld id="s7_13" label="Your address" c="#7ddc1f" ph="House 12, Road 5, Dhaka" />
-<Fld id="s7_14" label="Your email" c="#7ddc1f" ph="jane@email.com" />
-<Fld id="s7_15" label="Your phone" c="#7ddc1f" ph="+880 1700 000000" />
-<Fld id="s7_16" label="Date" c="#7ddc1f" ph="23 Nov 2026" />
-</div>
-<div className="sh" style={{ "--c": "#7ddc1f" } as CSSProperties}>Recipient details<i></i></div>
-<div className="sg">
-<Fld id="s7_17" label="Company address" c="#7ddc1f" ph="Level 4, Tower A, Gulshan" />
-<Fld id="s7_18" label="Hiring manager title" c="#7ddc1f" ph="Head of Design" />
-<Fld id="s7_19" label="Job reference number" c="#7ddc1f" ph="REF-2026-118" />
-<Fld id="s7_20" label="Where you found the role" c="#7ddc1f" ph="LinkedIn" />
-</div>
-<div className="sh" style={{ "--c": "#7ddc1f" } as CSSProperties}>Highlights<i></i></div>
-<div className="sg">
-<Fld id="s7_21" label="Key achievement 1" c="#7ddc1f" ph="Increased conversion by 32% through a checkout redesign..." h={90} />
-<Fld id="s7_22" label="Key achievement 2" c="#7ddc1f" ph="Led a team of 5 to launch a design system..." h={90} />
-<Fld id="s7_23" label="Why this company" c="#7ddc1f" ph="Mission and product culture" />
-</div>
-</div><div id="s8" style={{ scrollMarginTop: "210px", marginTop: "30px" }}><div style={{ display: "flex", alignItems: "center", gap: "14px", margin: "0 0 20px" }}><div style={{ flex: "none", width: "46px", height: "46px", borderRadius: "50%", background: "#ffffff", border: "1.5px solid " + BLUE, boxSizing: "border-box", display: "flex", alignItems: "center", justifyContent: "center" }}><svg width="23" height="23" viewBox="0 0 24 24" fill="none" stroke={BLUE} strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M2 12s4-7 10-7 10 7 10 7-4 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/></svg></div><div><div style={{ fontSize: "19px", fontWeight: "800", color: "#0b1024" }}>CV Preview</div><div style={{ fontSize: "12px", color: "#6b7390", marginTop: "2px" }}>Step 9 of 9 · Review and download</div></div></div><div className="sh" style={{ "--c": "#00d68f" } as CSSProperties}>Preview<i></i></div>
-<div className="sg">
-<div style={{ height: "330px", borderRadius: "16px", background: "#f3f5fb", border: "1.5px solid " + BLUE, display: "flex", alignItems: "center", justifyContent: "center" }}><div style={{ width: "230px", height: "290px", background: "#fff", borderRadius: "6px", boxShadow: "0 2px 8px rgba(0,0,0,.12)", padding: "22px", boxSizing: "border-box" }}><div style={{ height: "14px", width: "55%", borderRadius: "4px", background: BLUE }}></div><div style={{ height: "8px", width: "35%", borderRadius: "4px", background: "#c9cfe4", marginTop: "8px" }}></div><div style={{ height: "8px", borderRadius: "4px", background: "#dfe3f0", width: "90%", marginTop: "10px" }}></div><div style={{ height: "8px", borderRadius: "4px", background: "#dfe3f0", width: "75%", marginTop: "10px" }}></div><div style={{ height: "8px", borderRadius: "4px", background: "#dfe3f0", width: "85%", marginTop: "10px" }}></div><div style={{ height: "8px", borderRadius: "4px", background: "#dfe3f0", width: "60%", marginTop: "10px" }}></div><div style={{ height: "8px", borderRadius: "4px", background: "#dfe3f0", width: "80%", marginTop: "10px" }}></div><div style={{ height: "8px", borderRadius: "4px", background: "#dfe3f0", width: "70%", marginTop: "10px" }}></div><div style={{ height: "8px", borderRadius: "4px", background: "#dfe3f0", width: "88%", marginTop: "10px" }}></div><div style={{ height: "8px", borderRadius: "4px", background: "#dfe3f0", width: "55%", marginTop: "10px" }}></div></div></div>
-</div>
-<div className="sh" style={{ "--c": "#00d68f" } as CSSProperties}>Template<i></i></div>
-<div className="sg">
-<Fld id="s8_0" label="Template style" c="#00d68f" ph="Neon Modern" />
-<Fld id="s8_1" label="Accent colour" c="#00d68f" ph="Electric blue" />
-</div>
-<div className="sh" style={{ "--c": "#00d68f" } as CSSProperties}>Download<i></i></div>
-<div className="sg">
-<Fld id="s8_2" label="File format" c="#00d68f" ph="PDF" />
-<Fld id="s8_3" label="File name" c="#00d68f" ph="Jane_Doe_CV" />
-</div>
-<div className="sh" style={{ "--c": "#00d68f" } as CSSProperties}>Sections to include<i></i></div>
-<div className="sg">
-<Fld id="s8_4" label="Education" c="#00d68f" ph="Show" />
-<Fld id="s8_5" label="Projects" c="#00d68f" ph="Show" />
-<Fld id="s8_6" label="Certifications" c="#00d68f" ph="Show" />
-<Fld id="s8_7" label="Cover letter" c="#00d68f" ph="Attach" />
-</div>
-<div className="sh" style={{ "--c": "#00d68f" } as CSSProperties}>Sharing<i></i></div>
-<div className="sg">
-<Fld id="s8_8" label="Public link" c="#00d68f" ph="https://cv.example.com/janedoe" />
-<Fld id="s8_9" label="Password protection" c="#00d68f" ph="Off" />
-</div>
-<div className="sh" style={{ "--c": "#00d68f" } as CSSProperties}>Layout<i></i></div>
-<div className="sg">
-<Fld id="s8_10" label="Page size" c="#00d68f" ph="A4" />
-<Fld id="s8_11" label="Margins" c="#00d68f" ph="Normal" />
-<Fld id="s8_12" label="Font family" c="#00d68f" ph="Inter" />
-<Fld id="s8_13" label="Font size" c="#00d68f" ph="11 pt" />
-<Fld id="s8_14" label="Line spacing" c="#00d68f" ph="1.15" />
-</div>
-<div className="sh" style={{ "--c": "#00d68f" } as CSSProperties}>Style<i></i></div>
-<div className="sg">
-<Fld id="s8_15" label="Primary colour" c="#00d68f" ph="#22b8ff" />
-<Fld id="s8_16" label="Heading style" c="#00d68f" ph="Bold, uppercase" />
-<Fld id="s8_17" label="Photo" c="#00d68f" ph="Include, circular" />
-<Fld id="s8_18" label="Icons" c="#00d68f" ph="Show" />
-</div>
-<div className="sh" style={{ "--c": "#00d68f" } as CSSProperties}>Content checks<i></i></div>
-<div className="sg">
-<Fld id="s8_19" label="Spelling check" c="#00d68f" ph="Passed" />
-<Fld id="s8_20" label="Missing sections" c="#00d68f" ph="None" />
-<Fld id="s8_21" label="ATS compatibility" c="#00d68f" ph="92% score" />
-<Fld id="s8_22" label="Page count" c="#00d68f" ph="2 pages" />
-<Fld id="s8_23" label="Last saved" c="#00d68f" ph="Today, 6:55 PM" />
-</div>
-</div>
-<div style={{ display: "flex", justifyContent: "flex-end", gap: "18px", marginTop: "34px" }}>
-<div className="fb" style={{ width: "140px", background: "#fff", border: "1.5px solid " + BLUE }}>Back</div>
-<button
-  type="button"
-  className="fb"
-  disabled={submit.submitting}
-  onClick={submit.onSubmit}
-  style={{ width: "240px", background: BLUE, color: "#ffffff", border: "1.5px solid " + BLUE, cursor: submit.submitting ? "progress" : "pointer", opacity: submit.submitting ? 0.7 : 1, fontFamily: "inherit" }}
->
-  {submit.submitting ? "Submitting..." : "Submit CV"}
-</button>
-</div>
-{submit.message && (
-  <div role="status" style={{ marginTop: "16px", textAlign: "right", fontSize: "13px", fontWeight: 700, color: submit.status === "error" ? "#d6204f" : "#047857" }}>
-    {submit.message}
-  </div>
-)}
-</div>
-</div>
+    <section id={`sec-${section.key}`} className="scroll-mt-24 rounded-2xl border border-slate-200 bg-white shadow-sm">
+      <header className="flex items-start gap-3 border-b border-slate-100 px-6 py-5">
+        <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg bg-[#2b5cff]/10 text-[#2b5cff]">
+          {ICONS[section.key]}
+        </div>
+        <div className="min-w-0">
+          <h2 className="text-base font-semibold text-slate-900">{section.name}</h2>
+          <p className="mt-0.5 text-sm text-slate-500">{section.subtitle}</p>
+        </div>
+      </header>
 
-    </NeonCtx.Provider>
+      <div className="space-y-6 px-6 py-5">
+        {top}
+        {primary.map((g) => (
+          <GroupBlock key={g.title} group={g} values={values} filled={filled} onChange={onChange} />
+        ))}
+
+        {extras.length > 0 && (
+          <div>
+            <button
+              type="button"
+              onClick={onToggle}
+              aria-expanded={expanded}
+              className="flex items-center gap-1.5 text-sm font-medium text-[#2b5cff] hover:text-[#2350e0]"
+            >
+              <svg
+                className={`h-4 w-4 transition-transform ${expanded ? "rotate-90" : ""}`}
+                viewBox="0 0 20 20"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="2"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                aria-hidden
+              >
+                <path d="M7 4l6 6-6 6" />
+              </svg>
+              {expanded ? "Hide" : "Show"} {section.moreLabel}
+              {extraFilled > 0 && <span className="text-slate-400">({extraFilled} filled)</span>}
+            </button>
+            {expanded && (
+              <div className="mt-5 space-y-6">
+                {extras.map((g) => (
+                  <GroupBlock key={g.title} group={g} values={values} filled={filled} onChange={onChange} />
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+
+      {footer && (
+        <footer className="flex flex-wrap items-center justify-between gap-3 rounded-b-2xl border-t border-slate-100 bg-slate-50/70 px-6 py-3.5">
+          {footer}
+        </footer>
+      )}
+    </section>
   );
 }
 
@@ -1061,17 +1103,25 @@ function NeonTimelineForm({ upload, submit, ctx }: { upload: NeonUpload; submit:
 /* Page                                                                */
 /* ------------------------------------------------------------------ */
 type UploadState = "idle" | "uploading" | "done" | "error";
+type SaveStatus = { kind: "saving" | "saved" | "device" | "error"; msg: string };
+
+const localKey = (uid: string) => `cv-profile-sections:${uid}`;
 
 export default function ProfileGeneratorPage() {
-  const supabase = createClient();
+  const supabase = useMemo(() => createClient(), []);
 
-  const [state, setState] = useState<UploadState>("idle");
+  const [uploadState, setUploadState] = useState<UploadState>("idle");
   const [error, setError] = useState("");
   const [file, setFile] = useState<File | null>(null);
   const [dragActive, setDragActive] = useState(false);
 
   const [values, setValues] = useState<Record<string, string>>({});
   const [filled, setFilled] = useState<Record<string, boolean>>({});
+  const [saved, setSaved] = useState<Record<string, string>>({}); // snapshot of what is saved, per section
+  const [status, setStatus] = useState<Record<string, SaveStatus>>({});
+  const [openExtra, setOpenExtra] = useState<Record<string, boolean>>({});
+  const [loadingSaved, setLoadingSaved] = useState(true);
+
   const [userEmail, setUserEmail] = useState("");
   const [userId, setUserId] = useState("");
 
@@ -1079,22 +1129,159 @@ export default function ProfileGeneratorPage() {
   const [submitStatus, setSubmitStatus] = useState<"idle" | "success" | "error">("idle");
   const [submitMessage, setSubmitMessage] = useState("");
 
+  const [active, setActive] = useState(SECTIONS[0].key);
+
   const inputRef = useRef<HTMLInputElement>(null);
   const abortRef = useRef<AbortController | null>(null);
-
-  /* who is logged in (sent to n8n so it knows whose CV this is) */
-  useEffect(() => {
-    supabase.auth.getUser().then(({ data }) => {
-      setUserEmail(data.user?.email ?? "");
-      setUserId(data.user?.id ?? "");
-    });
-    return () => abortRef.current?.abort();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  const navRef = useRef<HTMLDivElement>(null);
 
   const setValue = (id: string, v: string) => setValues((s) => ({ ...s, [id]: v }));
 
-  /* ---------------- Upload ---------------- */
+  /* ---------------- Load the user + the sections saved earlier ---------------- */
+  useEffect(() => {
+    let cancelled = false;
+
+    const loadSaved = async (uid: string) => {
+      const rows: Record<string, Record<string, string>> = {};
+      try {
+        const { data, error: dbError } = await supabase.from(SAVE_TABLE).select("section,data").eq("user_id", uid);
+        if (dbError) throw dbError;
+        ((data ?? []) as { section: string; data: Record<string, string> }[]).forEach((r) => {
+          rows[r.section] = r.data ?? {};
+        });
+      } catch (err) {
+        console.warn("Could not read saved sections from the database:", err);
+      }
+      // copy kept on this device (used when the database could not be reached)
+      try {
+        const raw = localStorage.getItem(localKey(uid));
+        if (raw) {
+          const local = JSON.parse(raw) as Record<string, Record<string, string>>;
+          Object.keys(local).forEach((k) => {
+            if (!(k in rows)) rows[k] = local[k];
+          });
+        }
+      } catch {
+        /* storage blocked */
+      }
+      return rows;
+    };
+
+    supabase.auth.getUser().then(async ({ data }) => {
+      const u = data.user;
+      if (cancelled) return;
+      if (!u) {
+        setLoadingSaved(false);
+        return;
+      }
+      setUserEmail(u.email ?? "");
+      setUserId(u.id);
+
+      const rows = await loadSaved(u.id);
+      if (cancelled) return;
+
+      const merged: Record<string, string> = {};
+      const snaps: Record<string, string> = {};
+      const extraOpen: Record<string, boolean> = {};
+      Object.entries(rows).forEach(([key, d]) => {
+        if (!SECTION_IDS[key]) return;
+        SECTION_IDS[key].forEach((id) => {
+          const v = typeof d?.[id] === "string" ? d[id] : "";
+          merged[id] = v;
+          if (v.trim() && FIELD_INFO[id].extra) extraOpen[key] = true;
+        });
+        snaps[key] = snapOf(key, merged);
+      });
+      setValues((prev) => ({ ...merged, ...prev }));
+      setSaved((prev) => ({ ...prev, ...snaps }));
+      setOpenExtra((prev) => ({ ...extraOpen, ...prev }));
+      setLoadingSaved(false);
+    });
+
+    return () => {
+      cancelled = true;
+      abortRef.current?.abort();
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  /* ---------------- Top bar: highlight the section being read ---------------- */
+  useEffect(() => {
+    const onScroll = () => {
+      let k = SECTIONS[0].key;
+      SECTIONS.forEach((s) => {
+        const el = document.getElementById(`sec-${s.key}`);
+        if (el && el.getBoundingClientRect().top <= 150) k = s.key;
+      });
+      setActive(k);
+    };
+    document.addEventListener("scroll", onScroll, true);
+    window.addEventListener("resize", onScroll);
+    onScroll();
+    return () => {
+      document.removeEventListener("scroll", onScroll, true);
+      window.removeEventListener("resize", onScroll);
+    };
+  }, []);
+
+  // keep the active tab visible inside the top bar
+  useEffect(() => {
+    const bar = navRef.current;
+    const tab = document.getElementById(`tab-${active}`);
+    if (bar && tab) bar.scrollTo({ left: tab.offsetLeft - bar.clientWidth / 2 + tab.clientWidth / 2, behavior: "smooth" });
+  }, [active]);
+
+  const goTo = (key: string) => document.getElementById(`sec-${key}`)?.scrollIntoView({ behavior: "smooth", block: "start" });
+
+  /* ---------------- Saved / unsaved state per section ---------------- */
+  const isDirty = (key: string) => snapOf(key, values) !== (saved[key] ?? EMPTY_SNAP[key]);
+  const hasData = (key: string) => saved[key] !== undefined && saved[key] !== EMPTY_SNAP[key];
+  const savedCount = SAVEABLE.filter((s) => hasData(s.key) && !isDirty(s.key)).length;
+
+  const dataOf = (key: string) =>
+    Object.fromEntries(SECTION_IDS[key].map((id) => [id, (values[id] ?? "").trim()])) as Record<string, string>;
+
+  /** Save the given sections: database first, plus a copy on this device. */
+  const persist = async (keys: string[]): Promise<{ ok: boolean; where: "cloud" | "device"; message: string }> => {
+    if (!userId) return { ok: false, where: "device", message: "Please sign in again to save." };
+    const now = new Date().toISOString();
+    const rows = keys.map((k) => ({ user_id: userId, section: k, data: dataOf(k), updated_at: now }));
+
+    try {
+      const raw = localStorage.getItem(localKey(userId));
+      const all = raw ? (JSON.parse(raw) as Record<string, Record<string, string>>) : {};
+      rows.forEach((r) => (all[r.section] = r.data));
+      localStorage.setItem(localKey(userId), JSON.stringify(all));
+    } catch {
+      /* storage blocked */
+    }
+
+    const { error: dbError } = await supabase.from(SAVE_TABLE).upsert(rows, { onConflict: "user_id,section" });
+    if (dbError) {
+      console.warn("Could not save to the database:", dbError.message);
+      return { ok: true, where: "device", message: dbError.message };
+    }
+    return { ok: true, where: "cloud", message: "" };
+  };
+
+  const applyResult = (keys: string[], r: { ok: boolean; where: "cloud" | "device"; message: string }) => {
+    if (!r.ok) {
+      setStatus((s) => ({ ...s, ...Object.fromEntries(keys.map((k) => [k, { kind: "error", msg: r.message } as SaveStatus])) }));
+      return;
+    }
+    setSaved((s) => ({ ...s, ...Object.fromEntries(keys.map((k) => [k, snapOf(k, values)])) }));
+    setStatus((s) => ({
+      ...s,
+      ...Object.fromEntries(keys.map((k) => [k, { kind: r.where === "cloud" ? "saved" : "device", msg: r.message } as SaveStatus])),
+    }));
+  };
+
+  const saveSection = async (key: string) => {
+    setStatus((s) => ({ ...s, [key]: { kind: "saving", msg: "" } }));
+    applyResult([key], await persist([key]));
+  };
+
+  /* ---------------- Upload CV ---------------- */
   const handleFile = async (f: File) => {
     setError("");
 
@@ -1103,17 +1290,17 @@ export default function ProfileGeneratorPage() {
     const typeOk = f.type === "application/pdf" || f.type === "";
     if (!nameOk || !typeOk || !(await looksLikePdf(f))) {
       setError("Only PDF files are accepted. Please upload your CV as a PDF.");
-      setState("error");
+      setUploadState("error");
       return;
     }
     if (f.size > MAX_FILE_MB * 1024 * 1024) {
       setError(`This file is too large. The maximum size is ${MAX_FILE_MB} MB.`);
-      setState("error");
+      setUploadState("error");
       return;
     }
 
     setFile(f);
-    setState("uploading");
+    setUploadState("uploading");
 
     const controller = new AbortController();
     abortRef.current?.abort();
@@ -1137,19 +1324,27 @@ export default function ProfileGeneratorPage() {
       try {
         payload = JSON.parse(text);
       } catch {
-        /* not JSON: mapToForm will try to handle the string */
+        /* not JSON: the mapper will try to handle the string */
       }
 
       const neon = mapToNeon(payload, userEmail);
-      if (Object.keys(neon).length === 0) {
+      const ids = Object.keys(neon);
+      if (ids.length === 0) {
         throw new Error("The CV was uploaded, but no information came back. Please try again.");
       }
 
-      setValues(neon);
-      setFilled(Object.fromEntries(Object.keys(neon).map((id) => [id, true])));
-      setState("done");
+      // the CV overwrites the fields it has a value for; everything else stays as it was
+      setValues((prev) => ({ ...prev, ...neon }));
+      setFilled((prev) => ({ ...prev, ...Object.fromEntries(ids.map((id) => [id, true])) }));
+      const extraOpen: Record<string, boolean> = {};
+      ids.forEach((id) => {
+        const info = FIELD_INFO[id];
+        if (info?.extra) extraOpen[info.section] = true;
+      });
+      setOpenExtra((prev) => ({ ...prev, ...extraOpen }));
+      setUploadState("done");
     } catch (err) {
-      setState("error");
+      setUploadState("error");
       if (err instanceof DOMException && err.name === "AbortError") {
         setError("The request took too long. Please try again.");
       } else {
@@ -1178,10 +1373,10 @@ export default function ProfileGeneratorPage() {
     e.preventDefault();
     setDragActive(false);
     const f = e.dataTransfer.files?.[0];
-    if (f && state !== "uploading") handleFile(f);
+    if (f && uploadState !== "uploading") handleFile(f);
   };
 
-  /* ---------------- Submit: send every field (section + label + value) to n8n ---------------- */
+  /* ---------------- Submit Info: save everything + send it to n8n ---------------- */
   const handleSubmit = async () => {
     if (submitting) return;
     setSubmitting(true);
@@ -1192,6 +1387,10 @@ export default function ProfileGeneratorPage() {
     const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
 
     try {
+      // keep a saved copy of every section for the next login
+      const keys = SECTIONS.map((s) => s.key);
+      applyResult(keys, await persist(keys));
+
       const payload = buildSubmitPayload(values, userEmail, userId, file?.name ?? "");
       const res = await fetch(SUBMIT_CV_WEBHOOK, {
         method: "POST",
@@ -1202,7 +1401,7 @@ export default function ProfileGeneratorPage() {
       if (!res.ok) throw new Error(`Submit failed (${res.status})`);
 
       setSubmitStatus("success");
-      setSubmitMessage("Your CV was submitted successfully.");
+      setSubmitMessage("Your information was submitted successfully.");
     } catch (err) {
       setSubmitStatus("error");
       if (err instanceof DOMException && err.name === "AbortError") {
@@ -1216,38 +1415,223 @@ export default function ProfileGeneratorPage() {
     }
   };
 
-  const startOver = () => {
-    abortRef.current?.abort();
-    setFile(null);
-    setValues({});
-    setFilled({});
-    setError("");
-    setState("idle");
-  };
+  /* ---------------- Pieces of the layout ---------------- */
+  const uploading = uploadState === "uploading";
+  const filledCount = Object.keys(filled).length;
 
-  const hiddenInput = (
-    <input ref={inputRef} type="file" accept=".pdf,application/pdf" className="hidden" onChange={onInputChange} />
+  const uploadSlot = (
+    <div>
+      <div
+        role="button"
+        tabIndex={0}
+        onClick={() => !uploading && inputRef.current?.click()}
+        onKeyDown={(e) => {
+          if ((e.key === "Enter" || e.key === " ") && !uploading) inputRef.current?.click();
+        }}
+        onDragOver={onDragOver}
+        onDragEnter={onDragOver}
+        onDragLeave={onDragLeave}
+        onDrop={onDrop}
+        className={`flex flex-col items-center justify-center gap-1.5 rounded-xl border-2 border-dashed px-6 py-10 text-center transition ${
+          uploading ? "cursor-progress" : "cursor-pointer"
+        } ${
+          dragActive
+            ? "border-[#2b5cff] bg-blue-50"
+            : uploadState === "error"
+              ? "border-red-300 bg-red-50/40"
+              : "border-slate-300 bg-slate-50/60 hover:border-[#2b5cff] hover:bg-blue-50/40"
+        }`}
+      >
+        {uploading ? (
+          <>
+            <Spinner />
+            <p className="mt-1 text-sm font-semibold text-slate-800">Reading your CV...</p>
+            <p className="max-w-full truncate text-xs text-slate-500">{file?.name} · this can take a few seconds</p>
+          </>
+        ) : uploadState === "done" && file ? (
+          <>
+            <svg className="h-8 w-8 text-emerald-500" viewBox="0 0 20 20" fill="currentColor" aria-hidden>
+              <path
+                fillRule="evenodd"
+                d="M10 18a8 8 0 100-16 8 8 0 000 16zm3.7-9.3a1 1 0 00-1.4-1.4L9 10.6 7.7 9.3a1 1 0 00-1.4 1.4l2 2a1 1 0 001.4 0l4-4z"
+                clipRule="evenodd"
+              />
+            </svg>
+            <p className="max-w-full truncate text-sm font-semibold text-slate-800">{file.name}</p>
+            <p className="text-sm text-slate-600">
+              {filledCount} fields were filled from your CV. Check each section below and save it.
+            </p>
+            <p className="text-xs text-slate-400">Click here to upload a different CV</p>
+          </>
+        ) : (
+          <>
+            <div className="mb-1 flex h-11 w-11 items-center justify-center rounded-full bg-[#2b5cff]/10 text-[#2b5cff]">
+              {ICONS.s0}
+            </div>
+            <p className="text-sm text-slate-700">
+              Drag and drop your CV here, or <span className="font-semibold text-[#2b5cff]">browse</span>
+            </p>
+            <p className="text-xs text-slate-400">PDF only, up to {MAX_FILE_MB} MB</p>
+          </>
+        )}
+      </div>
+      {uploadState === "error" && error && (
+        <p role="alert" className="mt-3 text-sm font-medium text-red-600">
+          {error}
+        </p>
+      )}
+    </div>
   );
 
-  /* ---------------- Single page: neon timeline form, CV upload is its first step ---------------- */
+  const statusNode = (key: string) => {
+    const st = status[key];
+    if (st?.kind === "saving") return <span className="text-sm text-slate-500">Saving...</span>;
+    if (st?.kind === "error")
+      return (
+        <span role="alert" className="text-sm font-medium text-red-600">
+          {st.msg}
+        </span>
+      );
+    if (isDirty(key)) return <span className="text-sm text-amber-600">You have unsaved changes</span>;
+    if (hasData(key)) {
+      return st?.kind === "device" ? (
+        <span className="text-sm text-amber-600">Saved on this device only (database not reachable)</span>
+      ) : (
+        <span className="text-sm font-medium text-emerald-600">Saved</span>
+      );
+    }
+    return <span className="text-sm text-slate-400">Nothing saved yet</span>;
+  };
+
+  const saveButtonCls =
+    "rounded-lg bg-[#2b5cff] px-5 py-2 text-sm font-semibold text-white shadow-sm hover:bg-[#2350e0] disabled:cursor-not-allowed disabled:opacity-50";
+
+  const footerFor = (key: string): ReactNode => {
+    if (key === "s0") return undefined;
+    if (key === "s6") {
+      return (
+        <>
+          <span
+            role="status"
+            className={`text-sm ${
+              submitStatus === "error" ? "font-medium text-red-600" : submitStatus === "success" ? "font-medium text-emerald-600" : "text-slate-500"
+            }`}
+          >
+            {submitMessage || "This saves every section and sends your information."}
+          </span>
+          <button type="button" onClick={handleSubmit} disabled={submitting} className={saveButtonCls}>
+            {submitting ? "Submitting..." : "Submit Info"}
+          </button>
+        </>
+      );
+    }
+    const saving = status[key]?.kind === "saving";
+    return (
+      <>
+        {statusNode(key)}
+        <button type="button" onClick={() => saveSection(key)} disabled={!isDirty(key) || saving} className={saveButtonCls}>
+          {saving ? "Saving..." : "Save section"}
+        </button>
+      </>
+    );
+  };
+
+  /* ---------------- Render ---------------- */
   return (
-    <>
-      {hiddenInput}
-      <NeonTimelineForm
-        upload={{
-          uploading: state === "uploading",
-          dragActive,
-          error: state === "error" ? error : "",
-          fileName: file?.name ?? "",
-          filledCount: Object.keys(filled).length,
-          onPick: () => inputRef.current?.click(),
-          onDragOver,
-          onDragLeave,
-          onDrop,
-        }}
-        submit={{ submitting, status: submitStatus, message: submitMessage, onSubmit: handleSubmit }}
-        ctx={{ values, filled, setValue }}
-      />
-    </>
+    <div className="mx-auto w-full max-w-5xl pb-24">
+      <input ref={inputRef} type="file" accept=".pdf,application/pdf" className="hidden" onChange={onInputChange} />
+      <div id="sec-top" />
+
+      {/* intro + progress */}
+      <div className="mb-5 flex flex-wrap items-end justify-between gap-4">
+        <div>
+          <h1 className="text-xl font-semibold text-slate-900">Build your profile</h1>
+          <p className="mt-1 text-sm text-slate-500">
+            Upload your CV to fill most of this in. Then check each section and save it. You can come back any time.
+          </p>
+        </div>
+        <div className="w-full sm:w-56">
+          <div className="flex items-center justify-between text-xs text-slate-500">
+            <span>Progress</span>
+            <span className="font-medium text-slate-700">
+              {savedCount} of {SAVEABLE.length} sections saved
+            </span>
+          </div>
+          <div className="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-slate-200">
+            <div
+              className="h-full rounded-full bg-[#2b5cff] transition-all"
+              style={{ width: `${(savedCount / SAVEABLE.length) * 100}%` }}
+            />
+          </div>
+        </div>
+      </div>
+
+      {loadingSaved && <p className="mb-3 text-xs text-slate-400">Loading your saved information...</p>}
+
+      {/* section bar */}
+      <nav className="sticky top-0 z-30 -mx-1 border-b border-slate-200 bg-white/95 backdrop-blur" aria-label="Sections">
+        <div
+          ref={navRef}
+          className="relative flex gap-1 overflow-x-auto px-1 py-2 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
+        >
+          {SECTIONS.map((s, i) => {
+            const on = active === s.key;
+            const dirty = s.key !== "s0" && isDirty(s.key);
+            const done = s.key !== "s0" && !dirty && hasData(s.key);
+            return (
+              <button
+                key={s.key}
+                id={`tab-${s.key}`}
+                type="button"
+                onClick={() => goTo(s.key)}
+                className={`flex shrink-0 items-center gap-2 whitespace-nowrap rounded-lg px-3 py-2 text-sm font-medium transition ${
+                  on ? "bg-[#2b5cff]/10 text-[#2b5cff]" : "text-slate-600 hover:bg-slate-100"
+                }`}
+              >
+                <span
+                  className={`flex h-5 w-5 items-center justify-center rounded-full text-[11px] font-semibold ${
+                    on ? "bg-[#2b5cff] text-white" : "bg-slate-200 text-slate-600"
+                  }`}
+                >
+                  {i + 1}
+                </span>
+                {s.tab}
+                {dirty && <span className="h-1.5 w-1.5 rounded-full bg-amber-500" title="Unsaved changes" />}
+                {done && <span className="h-1.5 w-1.5 rounded-full bg-emerald-500" title="Saved" />}
+              </button>
+            );
+          })}
+        </div>
+      </nav>
+
+      {/* sections */}
+      <div className="mt-6 space-y-6">
+        {SECTIONS.map((s) => (
+          <SectionCard
+            key={s.key}
+            section={s}
+            values={values}
+            filled={filled}
+            onChange={setValue}
+            expanded={!!openExtra[s.key]}
+            onToggle={() => setOpenExtra((o) => ({ ...o, [s.key]: !o[s.key] }))}
+            top={s.key === "s0" ? uploadSlot : undefined}
+            footer={footerFor(s.key)}
+          />
+        ))}
+      </div>
+
+      {/* back to top */}
+      <button
+        type="button"
+        aria-label="Back to top"
+        onClick={() => document.getElementById("sec-top")?.scrollIntoView({ behavior: "smooth", block: "start" })}
+        className="fixed bottom-6 right-6 z-40 flex h-11 w-11 items-center justify-center rounded-full border border-slate-200 bg-white text-slate-600 shadow-md hover:text-[#2b5cff]"
+      >
+        <svg className="h-5 w-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+          <path d="M12 19V5M5 12l7-7 7 7" />
+        </svg>
+      </button>
+    </div>
   );
 }
