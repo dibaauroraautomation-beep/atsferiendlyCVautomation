@@ -21,6 +21,7 @@ import { createClient } from "@/lib/supabase/client";
 /* Config                                                              */
 /* ------------------------------------------------------------------ */
 const UPLOAD_CV_WEBHOOK = "https://n8naurora.duckdns.org/webhook/upload-cv-indeed";
+// const UPLOAD_CV_WEBHOOK = "https://n8naurora.duckdns.org/webhook-test/upload-cv-indeed";
 const SUBMIT_CV_WEBHOOK = "https://n8naurora.duckdns.org/webhook/submitCV";
 const MAX_FILE_MB = 5;
 const REQUEST_TIMEOUT_MS = 120_000;
@@ -434,8 +435,307 @@ const NEON_SECTION_HINT: Record<string, string> = {
   coverletter: "s7",
 };
 
+/* ---- n8n answers with rows of the CV table (one flat object per upload) ---- */
+const rowText = (v: unknown): string => {
+  if (v === null || v === undefined) return "";
+  const s = typeof v === "string" ? v : typeof v === "number" ? String(v) : "";
+  const x = s.trim();
+  return x.toLowerCase() === "null" || x.toLowerCase() === "undefined" ? "" : x;
+};
+
+const parseMaybeJson = (v: unknown): unknown => {
+  if (typeof v !== "string") return v;
+  try {
+    return JSON.parse(v);
+  } catch {
+    return v;
+  }
+};
+
+/** One row or several rows can come back: take the row of the file that was just uploaded (newest one). */
+function pickRow(raw: unknown, fileName: string): Record<string, unknown> | null {
+  const v: unknown = parseMaybeJson(raw);
+  if (v && typeof v === "object" && !Array.isArray(v)) {
+    const o = v as Record<string, unknown>;
+    return "personalinfo" in o || "cvfilename" in o ? o : null;
+  }
+  if (!Array.isArray(v)) return null;
+  const rows = v.filter(
+    (x): x is Record<string, unknown> => !!x && typeof x === "object" && ("personalinfo" in x || "cvfilename" in x),
+  );
+  if (rows.length === 0) return null;
+  const same = rows.filter((r) => norm(rowText(r.cvfilename)) === norm(fileName));
+  const pool = same.length ? same : rows;
+  const stamp = (r: Record<string, unknown>) =>
+    Date.parse(rowText(r.createdAt) || rowText(r.uploaddate)) || Number(r.id) || 0;
+  return pool.reduce((best, r) => (stamp(r) >= stamp(best) ? r : best));
+}
+
+const TECH_WORDS = [
+  "Python", "PyTorch", "TensorFlow", "scikit-learn", "Docker", "Kubernetes", "Airflow", "Prefect", "GitHub Actions",
+  "Jenkins", "Terraform", "AWS", "S3", "ECS", "Azure", "GCP", "Prometheus", "Grafana", "SQL", "PostgreSQL", "MLflow",
+  "Kafka", "Spark", "React", "Node.js", "JavaScript", "TypeScript", "Java", "Go", "Git", "FastAPI", "REST",
+];
+const findTech = (text: string) =>
+  TECH_WORDS.filter((w) =>
+    new RegExp("(^|[^A-Za-z0-9])" + w.replace(/[.+]/g, "\\$&") + "([^A-Za-z0-9]|$)").test(text),
+  ).join(", ");
+
+/** Jobs written as:  Title — Company Jan 2023 – Present | Location   (description lines follow) */
+function parseDashJobs(text: string) {
+  const re =
+    /(?:^|\n|\.\s)([^\n.|—]+?)\s+—\s+([^\n|]*?)\s+((?:[A-Z][a-z]{2}\s+)?\d{4})\s*[–-]\s*((?:[A-Z][a-z]{2}\s+)?\d{4}|Present)\s*\|\s*([^\n]*)/g;
+  const hits: { title: string; company: string; start: string; end: string; loc: string; from: number; to: number }[] = [];
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(text))) {
+    hits.push({
+      title: m[1].trim(),
+      company: m[2].trim(),
+      start: m[3],
+      end: m[4],
+      loc: m[5].trim(),
+      from: m.index + m[0].indexOf(m[1]),
+      to: m.index + m[0].length,
+    });
+  }
+  return hits.map((h, i) => ({
+    ...h,
+    desc: text.slice(h.to, i + 1 < hits.length ? hits[i + 1].from : text.length).trim(),
+  }));
+}
+
+/** One CV row (personalinfo, education, experience, skill, ...) -> neon field values. */
+function mapRowToNeon(row: Record<string, unknown>): Record<string, string> {
+  const out: Record<string, string> = {};
+  const put = (s: string, l: string, v: string) => {
+    if (!v) return;
+    const f = NEON_FIELDS.find((x) => x.s === s && x.l === l && !(x.id in out));
+    if (f) out[f.id] = v;
+  };
+
+  // personalinfo = '[{"label":"Name","value":"..."}, ...]'
+  const info: Record<string, string> = {};
+  const pi = parseMaybeJson(row.personalinfo);
+  if (Array.isArray(pi)) {
+    pi.forEach((x) => {
+      const it = x as { label?: unknown; value?: unknown };
+      const k = rowText(it?.label).toLowerCase();
+      if (k) info[k] = rowText(it?.value);
+    });
+  }
+
+  const name = info["name"] || rowText(row.name);
+  const email = info["email"] || rowText(row.email);
+  const phone = info["contact number"] || info["phone"] || "";
+  const address = info["address"] || rowText(row.location);
+  const linkedin = info["linkedin"] || "";
+  const cvLang = info["preferred cv language"] || rowText(row.cvLanguage);
+  const level = info["experience level"] || rowText(row.experiencelevel);
+  const targets = rowText(row.Targetjob).split(",").map((x) => x.trim()).filter(Boolean);
+
+  put("s1", "Full name", name);
+  put("s1", "Email", email);
+  put("s1", "Phone", phone);
+  put("s1", "Location", address);
+  put("s1", "LinkedIn", linkedin);
+  put("s1", "Headline", targets[0] ?? "");
+  const addrParts = address.split(",").map((x) => x.trim()).filter(Boolean);
+  if (addrParts.length >= 2) {
+    put("s1", "City", addrParts[0]);
+    put("s1", "Country", addrParts[addrParts.length - 1]);
+  }
+  const baseName = rowText(row.cvfilename).replace(/\.pdf$/i, "");
+  put("s0", "LinkedIn profile URL", linkedin);
+  put("s0", "Language", cvLang);
+  put("s0", "CV title", baseName);
+  put("s0", "Target role", targets.join(", "));
+  put("s0", "Notes about this CV", level ? "Experience level: " + level : "");
+  put("s7", "Your full name", name);
+  put("s7", "Signature name", name);
+  put("s7", "Your email", email);
+  put("s7", "Your phone", phone);
+  put("s7", "Your address", address);
+  put("s8", "File name", baseName);
+
+  // education: one line per entry:  Degree | Institution | 2018 [| 2021]
+  type Cert = { name: string; org: string; date: string };
+  const certList: Cert[] = rowText(row.certificate)
+    .split("\n")
+    .map((x) => x.trim())
+    .filter(Boolean)
+    .map((n) => ({ name: n, org: "", date: "" }));
+  rowText(row.education)
+    .split("\n")
+    .map((l) => l.trim())
+    .filter(Boolean)
+    .forEach((line) => {
+      const parts = line.split("|").map((x) => x.trim());
+      const years = parts.slice(2).filter((x) => /^\d{4}$/.test(x));
+      if (/certif/i.test(parts[0])) {
+        certList.push({ name: parts[0], org: parts[1] ?? "", date: years[0] ?? "" });
+        return;
+      }
+      let degree = parts[0];
+      let field = "";
+      const mIn = degree.match(/^(.+?)\s+in\s+(.+)$/i);
+      const mComma = degree.match(/^(.+),\s*([^,]+)$/);
+      if (mIn) {
+        degree = mIn[1];
+        field = mIn[2];
+      } else if (mComma) {
+        degree = mComma[1];
+        field = mComma[2];
+      }
+      put("s2", "Degree", degree);
+      put("s2", "Field of study", field);
+      put("s2", "Institution", parts[1] ?? "");
+      if (years.length >= 2) {
+        put("s2", "Start date", years[0]);
+        put("s2", "End date", years[1]);
+      } else if (years.length === 1) {
+        put("s2", "End date", years[0]);
+      }
+    });
+
+  // experience (the projects part can be glued to the end of it)
+  let exp = rowText(row.experience);
+  let projText = rowText(row.project);
+  const pIdx = exp.search(/\bPROJECTS\b/);
+  if (pIdx >= 0) {
+    if (!projText) projText = exp.slice(pIdx).replace(/^PROJECTS\s*(\([^)]*\))?\s*/, "").trim();
+    exp = exp.slice(0, pIdx).trim();
+  }
+  let achText = "";
+  if (exp) {
+    const lines = exp.split("\n").map((l) => l.trim()).filter(Boolean);
+    const m = lines[0]?.match(/^(.+?)\s*\|\s*(.+?)\s*\|\s*(.+?)\s+—\s+(.+)$/);
+    const jobs = m ? [] : parseDashJobs(exp);
+    if (m) {
+      // Title | Company, City | Jan 2022 – Present — description
+      const comp = m[2].split(",").map((x) => x.trim());
+      const dates = m[3].split(/\s+[–-]\s+/);
+      put("s4", "Job title", m[1]);
+      put("s4", "Company", comp.length > 1 ? comp.slice(0, -1).join(", ") : comp[0]);
+      put("s4", "Location", comp.length > 1 ? comp[comp.length - 1] : "");
+      put("s4", "Start date", dates[0] ?? "");
+      put("s4", "End date", dates[1] ?? "");
+      put("s4", "Key achievements", m[4]);
+      achText = m[4];
+      put("s4", "Tools used", findTech(m[4]));
+      put("s4", "Major accomplishments", lines.slice(1).join("\n"));
+    } else if (jobs.length) {
+      // Title — Company Jan 2023 – Present | Location
+      const j = jobs[0];
+      put("s4", "Job title", j.title);
+      put("s4", "Company", j.company);
+      put("s4", "Location", j.loc);
+      put("s4", "Start date", j.start);
+      put("s4", "End date", j.end);
+      put("s4", "Key achievements", j.desc);
+      achText = j.desc;
+      put("s4", "Tools used", findTech(j.desc));
+      put(
+        "s4",
+        "Major accomplishments",
+        jobs
+          .slice(1)
+          .map((x) => `${x.title} - ${x.company} (${x.start} - ${x.end}): ${x.desc}`)
+          .join("\n\n"),
+      );
+    } else {
+      put("s4", "Key achievements", exp);
+      achText = exp;
+    }
+  }
+
+  // project:  Title — Role (first line), then the description
+  if (projText) {
+    const pl = projText.split("\n").map((l) => l.trim()).filter(Boolean);
+    const pm = pl[0]?.match(/^(.+?)\s+—\s+(.+)$/);
+    put("s3", "Project title", pm ? pm[1] : "");
+    put("s3", "Your role", pm ? pm[2] : "");
+    put("s3", "What did you build?", (pm ? pl.slice(1) : pl).join("\n"));
+    put("s3", "Technologies used", findTech(projText));
+  }
+
+  // skills
+  const skills = rowText(row.skill).split(/[,;\n]/).map((x) => x.trim()).filter(Boolean);
+  put("s6", "Skill", skills[0] ?? "");
+  put("s6", "Skill", skills[1] ?? "");
+  put("s6", "Describe your top strengths", skills.join(", "));
+
+  // certificates (first one fills the fields, the others go to the notes)
+  if (certList.length) {
+    put("s5", "Certification name", certList[0].name);
+    put("s5", "Issuing organisation", certList[0].org);
+    put("s5", "Issue date", certList[0].date);
+    put(
+      "s5",
+      "Additional notes",
+      certList
+        .slice(1)
+        .map((c) => [c.name, [c.org, c.date].filter(Boolean).join(", ")].filter(Boolean).join(" - "))
+        .join("\n"),
+    );
+  }
+
+  // languages, interests
+  put("s6", "Language", rowText(row.language).split(/\n|\|/).map((x) => x.trim()).filter(Boolean).join(", "));
+  put("s2", "Clubs & societies", rowText(row.cocurriculum));
+  put("s2", "Other academic notes", rowText(row.interest));
+
+  // saved cover letter ('coverLatter' = JSON with letter, subject, targetRole, ...): every key goes to its field
+  const CL_KEYS: Record<string, string> = {
+    letter: "Letter body", letterbody: "Letter body", body: "Letter body", coverletter: "Letter body",
+    subject: "Subject line", subjectline: "Subject line",
+    targetrole: "Job title applying for", jobtitle: "Job title applying for", role: "Job title applying for",
+    hiringmanager: "Hiring manager name", hiringmanagername: "Hiring manager name", recipient: "Hiring manager name",
+    hiringmanagertitle: "Hiring manager title",
+    company: "Company name", companyname: "Company name", employer: "Company name",
+    companyaddress: "Company address",
+    jobreference: "Job reference number", jobreferencenumber: "Job reference number", referencenumber: "Job reference number",
+    wherefound: "Where you found the role", whereyoufoundtherole: "Where you found the role", source: "Where you found the role",
+    whythiscompany: "Why this company", whycompany: "Why this company",
+    tone: "Writing tone", writingtone: "Writing tone", length: "Length", greeting: "Greeting",
+    openinghook: "Opening hook", closingline: "Closing line", closing: "Closing line",
+  };
+  const cl = parseMaybeJson(row.coverLatter);
+  if (cl && typeof cl === "object" && !Array.isArray(cl)) {
+    Object.entries(cl as Record<string, unknown>).forEach(([k, v]) => {
+      const label = CL_KEYS[norm(k)] ?? NEON_FIELDS.find((f) => f.s === "s7" && norm(f.l) === norm(k))?.l;
+      if (label) put("s7", label, rowText(v));
+    });
+  } else if (typeof cl === "string" && cl.trim() && rowText(row.coverLatter)) {
+    put("s7", "Letter body", rowText(row.coverLatter)); // plain text letter
+  }
+
+  // the rest of the Cover Letter step, built from the CV itself
+  const role = targets[0] ?? "";
+  put("s7", "Job title applying for", role);
+  put("s7", "Subject line", role ? "Application for " + role : "");
+  put("s7", "Greeting", "Dear Hiring Team,");
+  put("s7", "Contact line", [email, phone].filter(Boolean).join(" | "));
+  put("s7", "Date", new Date().toLocaleDateString("en-GB", { day: "numeric", month: "long", year: "numeric" }));
+  const ach = achText
+    .split(/\n|(?<=[.!?])\s+(?=[A-Z])/)
+    .map((x) => x.trim())
+    .filter((x) => x.length > 20);
+  put("s7", "Key achievement 1", ach[0] ?? "");
+  put("s7", "Key achievement 2", ach[1] ?? "");
+  return out;
+}
+
 /** n8n response -> { fieldId: value } for the neon form. */
-function mapToNeon(raw: unknown, userEmail: string): Record<string, string> {
+function mapToNeon(raw: unknown, userEmail: string, fileName = ""): Record<string, string> {
+  const row = pickRow(raw, fileName);
+  if (row) {
+    const mapped = mapRowToNeon(row);
+    if (Object.keys(mapped).length) {
+      const emailField = NEON_FIELDS.find((f) => f.s === "s1" && f.l === "Email");
+      if (emailField && !mapped[emailField.id] && userEmail) mapped[emailField.id] = userEmail;
+      return mapped;
+    }
+  }
   const out: Record<string, string> = {};
   const byLabel = (s: string, l: string) => NEON_FIELDS.find((f) => f.s === s && f.l === l && !(f.id in out));
 
@@ -651,7 +951,6 @@ function NeonTimelineForm({ upload, submit, ctx }: { upload: NeonUpload; submit:
 <Fld id="s0_0" label="LinkedIn profile URL" c="#22b8ff" ph="linkedin.com/in/janedoe" />
 <Fld id="s0_1" label="Online CV / portfolio link" c="#22b8ff" ph="https://" />
 </div>
-<div className="sh" style={{ "--c": "#22b8ff" } as CSSProperties}>Parsing options<i></i></div>
 <div className="sg">
 <Fld id="s0_2" label="Language" c="#22b8ff" ph="English" />
 <Fld id="s0_3" label="Auto-fill sections" c="#22b8ff" ph="All sections" />
@@ -1121,12 +1420,22 @@ export default function ProfileGeneratorPage() {
     const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
 
     try {
+      // read the logged-in user right now, so email / id are never empty
+      let email = userEmail;
+      let uid = userId;
+      if (!email || !uid) {
+        const { data } = await supabase.auth.getUser();
+        email = email || data.user?.email || "";
+        uid = uid || data.user?.id || "";
+      }
+
       const fd = new FormData();
       fd.append("cv", f, f.name);
       fd.append("fileName", f.name);
       fd.append("uploadDate", new Date().toISOString());
-      if (userEmail) fd.append("email", userEmail);
-      if (userId) fd.append("user id", userId);
+      fd.append("email", email);
+      fd.append("user id", uid);
+      fd.append("user_id", uid); // same value, easier to read in n8n
 
       // Don't set Content-Type yourself: the browser adds the multipart boundary
       const res = await fetch(UPLOAD_CV_WEBHOOK, { method: "POST", body: fd, signal: controller.signal });
@@ -1140,7 +1449,7 @@ export default function ProfileGeneratorPage() {
         /* not JSON: mapToForm will try to handle the string */
       }
 
-      const neon = mapToNeon(payload, userEmail);
+      const neon = mapToNeon(payload, userEmail, f.name);
       if (Object.keys(neon).length === 0) {
         throw new Error("The CV was uploaded, but no information came back. Please try again.");
       }
