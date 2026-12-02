@@ -6,6 +6,7 @@ import { createClient } from "@/lib/supabase/client";
 import { fetchJobs, triggerJobSearch, NOT_AVAILABLE, type Job } from "@/lib/jobs";
 import { generateCoverLetterPDF } from "@/app/components/jsPDF";
 import { generateCoverLetterDocx } from "@/app/components/DocxGenerator";
+import { convertPdfToDocx } from "@/app/components/pdfToDocx"; // PDF -> Word (used by the ATS CV popup)
 /* ------------------------------------------------------------------ */
 /* Jobs come from the n8n webhook (see lib/jobs.ts).                    */
 /* Columns: jobtitle, company, matchscore, location, applylink          */
@@ -99,6 +100,137 @@ const STATUS_OPTIONS: { value: JobStatus; label: string }[] = [
 const CELL = "border-b border-r border-slate-200 px-3 py-3.5 align-middle";
 const CELL_LAST = "border-b border-slate-200 px-3 py-3.5 align-middle";
 /* ------------------------------------------------------------------ */
+/* ATS CV: PDF preview + PDF / DOCX download                            */
+/* ------------------------------------------------------------------ */
+type CvFiles = { pdf: string; doc: string; preview: string };
+
+const MIME_PDF = "application/pdf";
+const MIME_DOCX = "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
+
+const normKey = (k: string) => k.toLowerCase().replace(/[^a-z0-9]/g, "");
+
+function b64ToBlobUrl(b64: string, mime: string): string {
+  try {
+    const bin = atob(b64.replace(/^data:[^,]*,/, "").replace(/\s/g, ""));
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    return URL.createObjectURL(new Blob([bytes], { type: mime }));
+  } catch {
+    return "";
+  }
+}
+
+const googleId = (u: string) => u.match(/\/d\/([\w-]+)/)?.[1] ?? u.match(/[?&]id=([\w-]+)/)?.[1] ?? "";
+
+/** One value (link, data URL or base64) -> a usable URL for the wanted file type ("" if it is not that type). */
+function cvUrl(src: unknown, want: "pdf" | "doc"): string {
+  if (typeof src !== "string") return "";
+  const s = src.trim();
+  if (!s) return "";
+  const mime = want === "pdf" ? MIME_PDF : MIME_DOCX;
+
+  if (s.startsWith("data:")) {
+    const isDoc = /word/i.test(s.slice(0, 120));
+    const isPdf = /pdf/i.test(s.slice(0, 40));
+    return (want === "pdf" ? isPdf : isDoc) ? b64ToBlobUrl(s, mime) : "";
+  }
+  if (!/^https?:\/\//i.test(s)) {
+    // raw base64: a PDF starts with "JVBER" ("%PDF"), a .docx (zip) starts with "UEsD"
+    if (want === "pdf" && s.startsWith("JVBER")) return b64ToBlobUrl(s, mime);
+    if (want === "doc" && s.startsWith("UEsD")) return b64ToBlobUrl(s, mime);
+    return "";
+  }
+
+  const id = googleId(s);
+  if (/docs\.google\.com\/document/i.test(s) && id) {
+    return `https://docs.google.com/document/d/${id}/export?format=${want === "pdf" ? "pdf" : "docx"}`;
+  }
+  if (/drive\.google\.com/i.test(s) && id) {
+    return want === "pdf" ? `https://drive.google.com/uc?export=download&id=${id}` : "";
+  }
+  const isDocExt = /\.docx?($|[?#])/i.test(s);
+  if (want === "doc") return isDocExt ? s : "";
+  return isDocExt ? "" : s; // any other link is treated as the PDF
+}
+
+/** The CV value (link, base64, data URL or JSON like {pdf, doc}) -> { pdf, doc, preview }. */
+function resolveCv(raw: unknown): CvFiles | null {
+  let v: unknown = raw;
+  if (typeof v === "string") {
+    const t = v.trim();
+    if (t.startsWith("{") || t.startsWith("[")) {
+      try {
+        v = JSON.parse(t);
+      } catch {
+        /* plain text */
+      }
+    }
+  }
+  if (Array.isArray(v)) v = v[0];
+
+  let pdfSrc: unknown = v;
+  let docSrc: unknown = v;
+  if (v && typeof v === "object") {
+    const o = v as Record<string, unknown>;
+    const pick = (names: string[]) => {
+      const k = Object.keys(o).find((x) => names.includes(normKey(x)));
+      return k ? o[k] : undefined;
+    };
+    pdfSrc = pick(["pdf", "pdfurl", "pdflink", "pdfbase64", "atscv", "cv", "cvurl", "cvlink", "url", "link", "file", "fileurl"]);
+    docSrc = pick(["doc", "docx", "docurl", "docxurl", "doclink", "docxlink", "docbase64", "docxbase64", "word", "wordurl"]) ?? pdfSrc;
+  }
+
+  const pdf = cvUrl(pdfSrc, "pdf");
+  const doc = cvUrl(docSrc, "doc");
+  if (!pdf && !doc) return null;
+
+  const pdfText = typeof pdfSrc === "string" ? pdfSrc.trim() : "";
+  const gid = googleId(pdfText);
+  const preview =
+    /docs\.google\.com\/document/i.test(pdfText) && gid
+      ? `https://docs.google.com/document/d/${gid}/preview`
+      : /drive\.google\.com/i.test(pdfText) && gid
+        ? `https://drive.google.com/file/d/${gid}/preview`
+        : pdf
+          ? `${pdf}#view=FitH`
+          : "";
+  return { pdf, doc, preview };
+}
+
+/** The CV of one job row. The PDF comes from job.cvLink; a DOC link is optional (job.cvDocLink). */
+function jobCv(job: Job): CvFiles | null {
+  const extra = job as Job & { cvDocLink?: string | null; cvDocxLink?: string | null };
+  const docLink = (extra.cvDocLink || extra.cvDocxLink || "").trim();
+  const pdfRaw = (job.cvLink ?? "").trim();
+  if (!pdfRaw) return null;
+  if (docLink && !pdfRaw.startsWith("{") && !pdfRaw.startsWith("[")) return resolveCv({ pdf: pdfRaw, doc: docLink });
+  return resolveCv(pdfRaw);
+}
+
+/** Save a Blob as a file on the user's computer. */
+function saveBlob(blob: Blob, name: string) {
+  const href = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = href;
+  a.download = name;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(href), 10_000);
+}
+
+/** Save a file from a link. If the link blocks fetch (CORS), open it in a new tab instead. */
+async function downloadFile(url: string, name: string) {
+  try {
+    const res = await fetch(url);
+    if (!res.ok) throw new Error(String(res.status));
+    saveBlob(await res.blob(), name);
+  } catch {
+    window.open(url, "_blank", "noopener,noreferrer");
+  }
+}
+
+/* ------------------------------------------------------------------ */
 /* Page                                                                */
 /* ------------------------------------------------------------------ */
 export default function JobsPage() {
@@ -121,6 +253,9 @@ export default function JobsPage() {
   const [searching, setSearching] = useState(false);
   const [searchNotice, setSearchNotice] = useState("");
   const [activeSearch, setActiveSearch] = useState<string | null>(null);
+  const [cvJob, setCvJob] = useState<Job | null>(null); // job whose ATS CV is open
+  const [cvBusy, setCvBusy] = useState<"" | "pdf" | "doc">(""); // which CV download is running
+  const [cvError, setCvError] = useState(""); // message when the DOCX conversion fails
   const [letterJob, setLetterJob] = useState<Job | null>(null);   // job whose cover letter is open
   // Name sent to n8n. Uses the name saved on the Supabase account, falls back to the email.
     // Action column: jobs the user already opened ("View" becomes "Viewed")
@@ -132,6 +267,41 @@ export default function JobsPage() {
     String(meta.full_name || meta.name || meta.display_name || meta.username || "").trim() ||
     user?.email?.split("@")[0] ||
     "Unknown";
+
+  /* ---------- ATS CV popup: PDF preview + PDF / DOCX download ---------- */
+  const cvFiles = useMemo(() => (cvJob ? jobCv(cvJob) : null), [cvJob]);
+
+  // free the memory of a CV that was built in the browser (base64 case)
+  useEffect(
+    () => () => {
+      [cvFiles?.pdf, cvFiles?.doc].forEach((u) => {
+        if (u && u.startsWith("blob:")) URL.revokeObjectURL(u);
+      });
+    },
+    [cvFiles],
+  );
+
+  const downloadCv = async (kind: "pdf" | "doc") => {
+    const base = profileName.trim().replace(/\s+/g, "_") || "My";
+    setCvError("");
+    setCvBusy(kind);
+    try {
+      if (kind === "pdf") {
+        if (cvFiles?.pdf) await downloadFile(cvFiles.pdf, `${base}_ATS_CV.pdf`);
+      } else if (cvFiles?.doc) {
+        // a Word file is already available: just download it
+        await downloadFile(cvFiles.doc, `${base}_ATS_CV.docx`);
+      } else if (cvFiles?.pdf) {
+        // no Word file: convert the PDF to Word in the browser
+        saveBlob(await convertPdfToDocx(cvFiles.pdf), `${base}_ATS_CV.docx`);
+      }
+    } catch (err) {
+      console.error("CV download failed:", err);
+      setCvError(err instanceof Error ? err.message : "The CV could not be converted. Please try again.");
+    } finally {
+      setCvBusy("");
+    }
+  };
   /* ---------- Load jobs (n8n) + applied badges (Supabase) ---------- */
   const loadJobs = useCallback(async () => {
     if (!user) return;
@@ -546,7 +716,21 @@ export default function JobsPage() {
                         )}
                       </td>
                       {/* ATS CV */}
-                      <td className={`${CELL} text-center`}><ViewLink href={job.cvLink} /></td>
+                      <td className={`${CELL} text-center`}>
+                        {job.cvLink ? (
+                          <button
+                            onClick={() => {
+                              setCvError("");
+                              setCvJob(job);
+                            }}
+                            className="font-medium text-indigo-600 hover:text-indigo-800 hover:underline"
+                          >
+                            View
+                          </button>
+                        ) : (
+                          <span className="text-slate-400 leading-tight">{NOT_AVAILABLE}</span>
+                        )}
+                      </td>
                       {/* ATS Cover Letter */}
                       <td className={`${CELL} text-center`}>
                         {job.coverLetterLink ? (
@@ -632,6 +816,94 @@ export default function JobsPage() {
             <p className="whitespace-pre-wrap text-sm leading-relaxed text-slate-700">
               {letterJob.coverLetterText}
             </p>
+          </div>
+        </div>
+      )}
+
+      {/* ATS CV popup: PDF preview + PDF / DOCX download */}
+      {cvJob && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4"
+          onClick={() => setCvJob(null)}
+        >
+          <div
+            className="flex max-h-[92vh] w-full max-w-4xl flex-col rounded-xl bg-white p-5 shadow-xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="mb-3 flex items-start justify-between gap-3">
+              <div className="min-w-0">
+                <h3 className="text-base font-semibold text-slate-900">ATS CV</h3>
+                <p className="truncate text-xs text-slate-500">
+                  {cvJob.jobTitle}
+                  {cvJob.company ? ` · ${cvJob.company}` : ""}
+                </p>
+              </div>
+              <div className="flex shrink-0 items-center gap-3 text-xs font-medium">
+                {cvFiles?.pdf && (
+                  <a
+                    href={cvFiles.pdf}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="text-slate-500 hover:text-indigo-600"
+                  >
+                    Open
+                  </a>
+                )}
+                <button
+                  onClick={() => downloadCv("doc")}
+                  disabled={!(cvFiles?.doc || cvFiles?.pdf) || cvBusy !== ""}
+                  title={cvFiles?.doc ? "Download as Word file" : "Convert the PDF to a Word file"}
+                  className="text-slate-500 hover:text-indigo-600 disabled:cursor-not-allowed disabled:opacity-40 disabled:hover:text-slate-500"
+                >
+                  {cvBusy === "doc" ? "Converting..." : "DOCX"}
+                </button>
+                <button
+                  onClick={() => downloadCv("pdf")}
+                  disabled={!cvFiles?.pdf || cvBusy !== ""}
+                  title={cvFiles?.pdf ? "Download as PDF" : "PDF file is not available for this CV"}
+                  className="text-slate-500 hover:text-indigo-600 disabled:cursor-not-allowed disabled:opacity-40 disabled:hover:text-slate-500"
+                >
+                  {cvBusy === "pdf" ? "Downloading..." : "PDF"}
+                </button>
+                <button
+                  onClick={() => setCvJob(null)}
+                  aria-label="Close"
+                  className="text-slate-400 hover:text-slate-700"
+                >
+                  ✕
+                </button>
+              </div>
+            </div>
+
+            {cvError && (
+              <p role="alert" className="mb-2 rounded-md bg-red-50 px-3 py-2 text-xs font-medium text-red-600">
+                {cvError}
+              </p>
+            )}
+            {cvFiles?.preview ? (
+              <iframe
+                src={cvFiles.preview}
+                title="ATS CV preview"
+                className="h-[75vh] w-full rounded-lg border border-slate-200 bg-slate-50"
+              />
+            ) : (
+              <div className="rounded-lg border border-dashed border-slate-300 bg-slate-50 px-6 py-12 text-center text-sm text-slate-500">
+                A preview is not available for this CV.
+                {cvJob.cvLink && /^https?:\/\//i.test(cvJob.cvLink.trim()) && (
+                  <>
+                    {" "}
+                    <a
+                      href={cvJob.cvLink}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="font-medium text-indigo-600 hover:text-indigo-800 hover:underline"
+                    >
+                      Open the CV link
+                    </a>
+                  </>
+                )}
+              </div>
+            )}
           </div>
         </div>
       )}
