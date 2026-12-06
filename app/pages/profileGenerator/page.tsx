@@ -11,6 +11,9 @@
        Supabase table "cv_profile_sections", so it is back the next time the user logs in.
     3. The last section (Skills) has "Submit Info": it saves everything and sends
        every field (section + label + value) as JSON to n8n  .../webhook/submitCV
+    4. The Profile section has a photo upload (JPG / PNG / WEBP from the user's PC).
+       The photo is sent to n8n  .../webhook/cv-photo every time a "Save section"
+       button or "Submit Info" is clicked (together with the section data).
 
   Cover Letter and CV Preview are commented out for now (see the block below SECTIONS).
 */
@@ -25,8 +28,11 @@ import { createClient } from "@/lib/supabase/client";
 const UPLOAD_CV_WEBHOOK = "https://n8naurora.duckdns.org/webhook/upload-cv-indeed";
 // const UPLOAD_CV_WEBHOOK = "https://n8naurora.duckdns.org/webhook-test/upload-cv-indeed";
 const SUBMIT_CV_WEBHOOK = "https://n8naurora.duckdns.org/webhook/submitCV";
+const PHOTO_WEBHOOK = "https://n8naurora.duckdns.org/webhook/cv-photo"; // called on every save button + submit
 const SAVE_TABLE = "cv_profile_sections"; // columns: user_id, section, data (jsonb), updated_at
 const MAX_FILE_MB = 5;
+const MAX_PHOTO_MB = 5;
+const PHOTO_TYPES = ["image/jpeg", "image/png", "image/webp"];
 const REQUEST_TIMEOUT_MS = 120_000;
 
 /* ------------------------------------------------------------------ */
@@ -869,7 +875,13 @@ function mapToNeon(raw: unknown, userEmail: string): Record<string, string> {
 }
 
 /** Every field of the form, with its section + label, ready to send to n8n. */
-function buildSubmitPayload(values: Record<string, string>, email: string, userId: string, cvFileName: string) {
+function buildSubmitPayload(
+  values: Record<string, string>,
+  email: string,
+  userId: string,
+  cvFileName: string,
+  photoFileName: string,
+) {
   const fields: { id: string; section: string; label: string; value: string }[] = [];
   const data: Record<string, Record<string, string>> = {};
   const seen: Record<string, number> = {};
@@ -894,6 +906,7 @@ function buildSubmitPayload(values: Record<string, string>, email: string, userI
     email,
     "user id": userId,
     cvFileName,
+    photoFileName,
     fields, // flat list: [{ id, section, label, value }]
     data, // grouped: { "Profile Information": { "Full name": "..." } }
   };
@@ -1126,6 +1139,11 @@ export default function ProfileGeneratorPage() {
   const [userEmail, setUserEmail] = useState("");
   const [userId, setUserId] = useState("");
 
+  const [photoFile, setPhotoFile] = useState<File | null>(null); // photo picked from the PC
+  const [photoSentFile, setPhotoSentFile] = useState<File | null>(null); // the photo already sent to n8n
+  const [photoPreview, setPhotoPreview] = useState("");
+  const [photoError, setPhotoError] = useState("");
+
   const [submitting, setSubmitting] = useState(false);
   const [submitStatus, setSubmitStatus] = useState<"idle" | "success" | "error">("idle");
   const [submitMessage, setSubmitMessage] = useState("");
@@ -1135,6 +1153,7 @@ export default function ProfileGeneratorPage() {
   const inputRef = useRef<HTMLInputElement>(null);
   const abortRef = useRef<AbortController | null>(null);
   const navRef = useRef<HTMLDivElement>(null);
+  const photoInputRef = useRef<HTMLInputElement>(null);
 
   const setValue = (id: string, v: string) => setValues((s) => ({ ...s, [id]: v }));
 
@@ -1235,7 +1254,9 @@ export default function ProfileGeneratorPage() {
   const goTo = (key: string) => document.getElementById(`sec-${key}`)?.scrollIntoView({ behavior: "smooth", block: "start" });
 
   /* ---------------- Saved / unsaved state per section ---------------- */
-  const isDirty = (key: string) => snapOf(key, values) !== (saved[key] ?? EMPTY_SNAP[key]);
+  const photoPending = photoFile !== null && photoFile !== photoSentFile; // picked but not sent yet
+  const isDirty = (key: string) =>
+    snapOf(key, values) !== (saved[key] ?? EMPTY_SNAP[key]) || (key === "s1" && photoPending);
   const hasData = (key: string) => saved[key] !== undefined && saved[key] !== EMPTY_SNAP[key];
   const savedCount = SAVEABLE.filter((s) => hasData(s.key) && !isDirty(s.key)).length;
 
@@ -1277,9 +1298,82 @@ export default function ProfileGeneratorPage() {
     }));
   };
 
+  /* ---------------- Photo (Profile section) ---------------- */
+  // preview of the picked photo (the object URL is released when the photo changes)
+  useEffect(() => {
+    if (!photoFile) {
+      setPhotoPreview("");
+      return;
+    }
+    const url = URL.createObjectURL(photoFile);
+    setPhotoPreview(url);
+    return () => URL.revokeObjectURL(url);
+  }, [photoFile]);
+
+  const onPhotoChange = (e: ChangeEvent<HTMLInputElement>) => {
+    const f = e.target.files?.[0];
+    e.target.value = ""; // allow picking the same file again
+    if (!f) return;
+    if (!PHOTO_TYPES.includes(f.type)) {
+      setPhotoError("Please choose a JPG, PNG or WEBP image.");
+      return;
+    }
+    if (f.size > MAX_PHOTO_MB * 1024 * 1024) {
+      setPhotoError(`This photo is too large. The maximum size is ${MAX_PHOTO_MB} MB.`);
+      return;
+    }
+    setPhotoError("");
+    setPhotoFile(f);
+  };
+
+  const removePhoto = () => {
+    setPhotoFile(null);
+    setPhotoSentFile(null);
+    setPhotoError("");
+  };
+
+  /**
+   * Send the photo (if one is picked) + the data of the given sections to the cv-photo webhook.
+   * Called by every "Save section" button and by "Submit Info". Returns "" on success or an error message.
+   */
+  const sendToPhotoWebhook = async (keys: string[], trigger: string): Promise<string> => {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+    try {
+      const fd = new FormData();
+      if (photoFile) fd.append("photo", photoFile, photoFile.name);
+      fd.append("hasPhoto", photoFile ? "true" : "false");
+      fd.append("trigger", trigger); // "save-section" or "submit-cv"
+      fd.append("sections", JSON.stringify(keys.map((k) => SECTIONS.find((s) => s.key === k)?.name ?? k)));
+      fd.append("data", JSON.stringify(Object.fromEntries(keys.map((k) => [k, dataOf(k)]))));
+      fd.append("sentAt", new Date().toISOString());
+      if (userEmail) fd.append("email", userEmail);
+      if (userId) fd.append("user id", userId);
+
+      // Don't set Content-Type yourself: the browser adds the multipart boundary
+      const res = await fetch(PHOTO_WEBHOOK, { method: "POST", body: fd, signal: controller.signal });
+      if (!res.ok) throw new Error(`Photo upload failed (${res.status})`);
+
+      if (photoFile) setPhotoSentFile(photoFile);
+      return "";
+    } catch (err) {
+      if (err instanceof DOMException && err.name === "AbortError") return "the photo upload took too long.";
+      return err instanceof Error ? err.message : "the photo upload failed.";
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+
   const saveSection = async (key: string) => {
     setStatus((s) => ({ ...s, [key]: { kind: "saving", msg: "" } }));
-    applyResult([key], await persist([key]));
+    const result = await persist([key]);
+    applyResult([key], result);
+    if (!result.ok) return;
+
+    const photoErr = await sendToPhotoWebhook([key], "save-section");
+    if (photoErr) {
+      setStatus((s) => ({ ...s, [key]: { kind: "error", msg: `Saved, but: ${photoErr}` } }));
+    }
   };
 
   /* ---------------- Upload CV ---------------- */
@@ -1390,9 +1484,13 @@ export default function ProfileGeneratorPage() {
     try {
       // keep a saved copy of every section for the next login
       const keys = SECTIONS.map((s) => s.key);
-      applyResult(keys, await persist(keys));
+      const result = await persist(keys);
+      applyResult(keys, result);
 
-      const payload = buildSubmitPayload(values, userEmail, userId, file?.name ?? "");
+      // send the photo + all sections to the cv-photo webhook
+      const photoErr = result.ok ? await sendToPhotoWebhook(keys, "submit-cv") : "";
+
+      const payload = buildSubmitPayload(values, userEmail, userId, file?.name ?? "", photoFile?.name ?? "");
       const res = await fetch(SUBMIT_CV_WEBHOOK, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -1401,8 +1499,13 @@ export default function ProfileGeneratorPage() {
       });
       if (!res.ok) throw new Error(`Submit failed (${res.status})`);
 
-      setSubmitStatus("success");
-      setSubmitMessage("Your information was submitted successfully.");
+      if (photoErr) {
+        setSubmitStatus("error");
+        setSubmitMessage(`Your information was submitted, but: ${photoErr}`);
+      } else {
+        setSubmitStatus("success");
+        setSubmitMessage("Your information was submitted successfully.");
+      }
     } catch (err) {
       setSubmitStatus("error");
       if (err instanceof DOMException && err.name === "AbortError") {
@@ -1484,6 +1587,52 @@ export default function ProfileGeneratorPage() {
     </div>
   );
 
+  const photoSlot = (
+    <div className="flex flex-wrap items-center gap-5">
+      <div className="flex h-24 w-24 shrink-0 items-center justify-center overflow-hidden rounded-full border border-slate-200 bg-slate-100 text-slate-400">
+        {photoPreview ? (
+          // eslint-disable-next-line @next/next/no-img-element
+          <img src={photoPreview} alt="Your profile photo preview" className="h-full w-full object-cover" />
+        ) : (
+          <svg className="h-10 w-10" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+            <circle cx="12" cy="8" r="4" />
+            <path d="M4 21c0-4 4-7 8-7s8 3 8 7" />
+          </svg>
+        )}
+      </div>
+      <div className="min-w-0">
+        <p className="text-xs font-medium text-slate-600">Profile photo</p>
+        <p className="mt-0.5 text-xs text-slate-400">
+          JPG, PNG or WEBP, up to {MAX_PHOTO_MB} MB. It is sent when you click Save section.
+        </p>
+        {photoFile && <p className="mt-1 max-w-full truncate text-xs text-slate-500">{photoFile.name}</p>}
+        <div className="mt-2 flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={() => photoInputRef.current?.click()}
+            className="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-sm font-medium text-slate-700 hover:border-[#2b5cff] hover:text-[#2b5cff]"
+          >
+            {photoFile ? "Change photo" : "Upload photo"}
+          </button>
+          {photoFile && (
+            <button
+              type="button"
+              onClick={removePhoto}
+              className="rounded-lg px-3 py-1.5 text-sm font-medium text-slate-500 hover:bg-slate-100 hover:text-red-600"
+            >
+              Remove
+            </button>
+          )}
+        </div>
+        {photoError && (
+          <p role="alert" className="mt-2 text-sm font-medium text-red-600">
+            {photoError}
+          </p>
+        )}
+      </div>
+    </div>
+  );
+
   const statusNode = (key: string) => {
     const st = status[key];
     if (st?.kind === "saving") return <span className="text-sm text-slate-500">Saving...</span>;
@@ -1541,6 +1690,13 @@ export default function ProfileGeneratorPage() {
   return (
     <div className="mx-auto w-full max-w-5xl pb-24">
       <input ref={inputRef} type="file" accept=".pdf,application/pdf" className="hidden" onChange={onInputChange} />
+      <input
+        ref={photoInputRef}
+        type="file"
+        accept="image/jpeg,image/png,image/webp"
+        className="hidden"
+        onChange={onPhotoChange}
+      />
       <div id="sec-top" />
 
       {/* intro + progress */}
@@ -1616,7 +1772,7 @@ export default function ProfileGeneratorPage() {
             onChange={setValue}
             expanded={!!openExtra[s.key]}
             onToggle={() => setOpenExtra((o) => ({ ...o, [s.key]: !o[s.key] }))}
-            top={s.key === "s0" ? uploadSlot : undefined}
+            top={s.key === "s0" ? uploadSlot : s.key === "s1" ? photoSlot : undefined}
             footer={footerFor(s.key)}
           />
         ))}
